@@ -1,0 +1,60 @@
+name: Build macOS M4 (Tauri)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-latest # Apple Silicon runner
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust (aarch64-apple-darwin)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download standalone Codex CLI (Apple Silicon)
+        run: |
+          mkdir -p src-tauri/binaries
+          curl -fsSL -o /tmp/codex.tar.gz "https://github.com/openai/codex/releases/latest/download/codex-aarch64-apple-darwin.tar.gz"
+          tar -xzf /tmp/codex.tar.gz -C /tmp
+          cp /tmp/codex-aarch64-apple-darwin src-tauri/binaries/codex-aarch64-apple-darwin
+          chmod +x src-tauri/binaries/codex-aarch64-apple-darwin
+          # Also add externalBin entry for the CI bundle only
+          node -e "
+            const fs = require('fs');
+            const p = 'src-tauri/tauri.conf.json';
+            const cfg = JSON.parse(fs.readFileSync(p, 'utf8'));
+            cfg.bundle.externalBin = ['binaries/codex'];
+            fs.writeFileSync(p, JSON.stringify(cfg, null, 2));
+          "
+
+      - name: Build Tauri app (.dmg)
+        run: pnpm tauri build --target aarch64-apple-darwin
+
+      - name: Upload macOS M4 DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MuseScore-2.0-macOS-M4-arm64
+          path: |
+            src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg

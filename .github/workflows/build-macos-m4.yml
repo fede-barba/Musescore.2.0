@@ -6,9 +6,12 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: write
+
 jobs:
   build-macos-arm64:
-    runs-on: macos-latest # Apple Silicon runner
+    runs-on: macos-15
 
     steps:
       - name: Checkout repository
@@ -30,6 +33,11 @@ jobs:
         with:
           targets: aarch64-apple-darwin
 
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
@@ -40,7 +48,6 @@ jobs:
           tar -xzf /tmp/codex.tar.gz -C /tmp
           cp /tmp/codex-aarch64-apple-darwin src-tauri/binaries/codex-aarch64-apple-darwin
           chmod +x src-tauri/binaries/codex-aarch64-apple-darwin
-          # Also add externalBin entry for the CI bundle only
           node -e "
             const fs = require('fs');
             const p = 'src-tauri/tauri.conf.json';
@@ -49,12 +56,14 @@ jobs:
             fs.writeFileSync(p, JSON.stringify(cfg, null, 2));
           "
 
-      - name: Build Tauri app (.dmg)
-        run: pnpm tauri build --target aarch64-apple-darwin
-
-      - name: Upload macOS M4 DMG artifact
-        uses: actions/upload-artifact@v4
+      - name: Build Tauri app & draft release
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          name: MuseScore-2.0-macOS-M4-arm64
-          path: |
-            src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+          tagName: app-v__VERSION__
+          releaseName: 'MuseScore 2.0 v__VERSION__'
+          releaseBody: 'Build generata per macOS Apple Silicon (arm64).'
+          releaseDraft: true
+          prerelease: false
+          args: '--target aarch64-apple-darwin'

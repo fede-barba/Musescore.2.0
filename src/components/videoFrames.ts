@@ -1,3 +1,8 @@
+import * as pdfjsLib from 'pdfjs-dist'
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl
+
 export interface VideoFrame {
   timestampSec: number
   timestampLabel: string
@@ -93,10 +98,57 @@ export function readImageDataUrl(file: File): Promise<string> {
   })
 }
 
+export async function extractPdfPages(
+  file: File,
+  maxPages = 8,
+  maxDim = 1400,
+): Promise<{ totalPages: number; pages: VideoFrame[] }> {
+  const buf = await file.arrayBuffer()
+  const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buf) })
+  const pdf = await loadingTask.promise
+  try {
+    const totalPages = pdf.numPages
+    const count = Math.min(totalPages, maxPages)
+    const pages: VideoFrame[] = []
+
+    for (let pageNum = 1; pageNum <= count; pageNum++) {
+      const page = await pdf.getPage(pageNum)
+      const baseViewport = page.getViewport({ scale: 1 })
+      const scale = Math.min(2.2, maxDim / Math.max(baseViewport.width, baseViewport.height, 1))
+      const viewport = page.getViewport({ scale })
+
+      const canvas = document.createElement('canvas')
+      canvas.width = Math.max(1, Math.round(viewport.width))
+      canvas.height = Math.max(1, Math.round(viewport.height))
+      const ctx = canvas.getContext('2d')
+      if (!ctx) {
+        throw new Error('Canvas 2D non disponibile per il PDF')
+      }
+      ctx.fillStyle = '#ffffff'
+      ctx.fillRect(0, 0, canvas.width, canvas.height)
+
+      await page.render({ canvasContext: ctx, canvas, viewport }).promise
+      pages.push({
+        timestampSec: pageNum,
+        timestampLabel: `p.${pageNum}`,
+        dataUrl: canvas.toDataURL('image/jpeg', 0.85),
+      })
+    }
+
+    return { totalPages, pages }
+  } finally {
+    await loadingTask.destroy()
+  }
+}
+
 export async function readTextAttachment(
   file: File,
   maxChars = 24000,
 ): Promise<{ text: string; truncated: boolean }> {
+  const headBytes = new Uint8Array(await file.slice(0, 2048).arrayBuffer())
+  if (headBytes.some((b) => b === 0)) {
+    throw new Error(`Formato binario non supportato: ${file.name}. Usa PDF, immagini, video o file di testo/MusicXML.`)
+  }
   const raw = await file.text()
   if (raw.length <= maxChars) {
     return { text: raw, truncated: false }

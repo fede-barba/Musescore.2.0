@@ -27,15 +27,16 @@ export type AiProvider = 'chatgpt-codex' | 'openai-api'
 
 export interface AiAttachment {
   id: string
-  kind: 'image' | 'video' | 'file'
+  kind: 'image' | 'video' | 'pdf' | 'file'
   name: string
   size: number
   mimeType: string
-  /** Image data URL or first video frame preview */
+  /** Image data URL or first video/PDF page preview */
   previewUrl?: string
   dataUrl?: string
   frames?: VideoFrame[]
   durationSec?: number
+  totalPages?: number
   textContent?: string
   truncated?: boolean
 }
@@ -108,7 +109,7 @@ export interface WireMessage {
   role: 'user' | 'assistant' | 'tool'
   content: string
   attachments?: Array<{
-    kind: 'image' | 'video' | 'file'
+    kind: 'image' | 'video' | 'pdf' | 'file'
     name: string
     dataUrl?: string
     frames?: Array<{ timestampLabel: string; dataUrl: string }>
@@ -274,10 +275,20 @@ async function sendAiStep(
   }
 
   if (isTauriRuntime()) {
-    const data = await invoke<RawAiStepResponse>('ai_chat', { payload })
-    return {
-      reply: (data.reply || '').trim(),
-      toolCalls: Array.isArray(data.toolCalls) ? data.toolCalls : [],
+    try {
+      const data = await invoke<RawAiStepResponse>('ai_chat', { payload })
+      return {
+        reply: (data.reply || '').trim(),
+        toolCalls: Array.isArray(data.toolCalls) ? data.toolCalls : [],
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : typeof err === 'string'
+            ? err
+            : JSON.stringify(err) || 'Errore AI Tauri'
+      throw new Error(msg)
     }
   }
 

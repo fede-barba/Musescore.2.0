@@ -453,14 +453,34 @@ fn build_prompt(
                             ));
                         }
                     }
+                    "pdf" => {
+                        if let Some(frames) = &att.frames {
+                            let mut labels = Vec::new();
+                            for frame in frames {
+                                let idx = img_paths.len() + 1;
+                                if let Some(p) =
+                                    save_data_url(&frame.data_url, img_dir, &format!("pdf-{idx}"))
+                                {
+                                    img_paths.push(p);
+                                    labels.push(format!("#{} ({})", img_paths.len(), frame.timestamp_label));
+                                }
+                            }
+                            parts.push(format!(
+                                "[PDF allegato: {} -> pagine convertite in immagini: {}]",
+                                att.name,
+                                labels.join(", ")
+                            ));
+                        }
+                    }
                     "file" => {
                         if let Some(text) = &att.text_content {
+                            let clean: String = text.chars().filter(|&c| c != '\0').collect();
                             let tr = if att.truncated.unwrap_or(false) {
                                 " (troncato)"
                             } else {
                                 ""
                             };
-                            parts.push(format!("[File allegato: {}{tr}]\n{text}", att.name));
+                            parts.push(format!("[File allegato: {}{tr}]\n{clean}", att.name));
                         }
                     }
                     _ => {}
@@ -771,6 +791,7 @@ async fn ai_chat(payload: ChatPayload) -> Result<ChatResponse, String> {
                 build_prompt(&messages, &score_context, &tools, &mode, &img_dir);
 
             let mut cmd = codex_command(&bin);
+            cmd.current_dir(&out_dir);
             cmd.args([
                 "exec",
                 "--skip-git-repo-check",
@@ -826,19 +847,20 @@ async fn ai_chat(payload: ChatPayload) -> Result<ChatResponse, String> {
                 return Ok(stdout);
             }
 
-            Err(format!(
-                "{}",
-                if !stderr.is_empty() {
-                    stderr
-                } else if !stdout.is_empty() {
-                    stdout
-                } else {
-                    format!("codex terminato con codice {:?}", output.status.code())
-                }
-            )
-            .chars()
-            .take(500)
-            .collect::<String>())
+            let raw_err = if !stderr.is_empty() {
+                stderr
+            } else if !stdout.is_empty() {
+                stdout
+            } else {
+                format!("codex terminato con codice {:?}", output.status.code())
+            };
+            let chars: Vec<char> = raw_err.chars().collect();
+            let tail: String = if chars.len() > 800 {
+                format!("…{}", chars[chars.len() - 800..].iter().collect::<String>())
+            } else {
+                raw_err
+            };
+            Err(tail)
         })();
 
         let _ = fs::remove_dir_all(&img_dir);

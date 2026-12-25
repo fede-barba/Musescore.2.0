@@ -16,11 +16,18 @@ import {
 import { PlanQuestionsCard, ProposedPlanCard } from './PlanWidgets'
 import type { ScoreController } from './aiTools'
 import {
+  extractPdfPages,
   extractVideoFrames,
   formatBytes,
   readImageDataUrl,
   readTextAttachment,
 } from './videoFrames'
+
+function formatErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message.trim()) return err.message
+  if (typeof err === 'string' && err.trim()) return err
+  return fallback
+}
 import './AiDrawer.css'
 
 interface AiDrawerProps {
@@ -358,6 +365,21 @@ export function AiDrawer({
             frames,
             durationSec,
           })
+        } else if (
+          file.type === 'application/pdf' ||
+          file.name.toLowerCase().endsWith('.pdf')
+        ) {
+          const { totalPages, pages } = await extractPdfPages(file, 8)
+          added.push({
+            id,
+            kind: 'pdf',
+            name: file.name,
+            size: file.size,
+            mimeType: 'application/pdf',
+            previewUrl: pages[0]?.dataUrl,
+            frames: pages,
+            totalPages,
+          })
         } else {
           const { text, truncated } = await readTextAttachment(file)
           added.push({
@@ -373,7 +395,7 @@ export function AiDrawer({
       }
       setAttachments((prev) => [...prev, ...added])
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Errore lettura allegato')
+      setError(formatErrorMessage(err, 'Errore lettura allegato'))
     } finally {
       setAttaching(false)
     }
@@ -387,7 +409,7 @@ export function AiDrawer({
       setStatusMessage(res.message)
       await refreshStatus()
     } catch (err) {
-      setStatusMessage(err instanceof Error ? err.message : 'Errore connessione')
+      setStatusMessage(formatErrorMessage(err, 'Errore connessione'))
     } finally {
       setConnecting(false)
     }
@@ -505,7 +527,7 @@ export function AiDrawer({
           },
         ])
       } else {
-        setError(err instanceof Error ? err.message : 'Errore AI')
+        setError(formatErrorMessage(err, 'Errore AI'))
       }
     } finally {
       abortRef.current = null
@@ -812,7 +834,9 @@ export function AiDrawer({
                       {att.name}
                       {att.kind === 'video' && att.frames
                         ? ` · ${att.frames.length} frame`
-                        : ''}
+                        : att.kind === 'pdf' && att.frames
+                          ? ` · ${att.frames.length}${att.totalPages && att.totalPages > att.frames.length ? `/${att.totalPages}` : ''} pag.`
+                          : ''}
                     </span>
                   </div>
                 ))}
@@ -894,7 +918,9 @@ export function AiDrawer({
                     {formatBytes(att.size)}
                     {att.kind === 'video' && att.frames
                       ? ` · ${att.frames.length} frame`
-                      : ''}
+                      : att.kind === 'pdf' && att.frames
+                        ? ` · ${att.frames.length}${att.totalPages && att.totalPages > att.frames.length ? `/${att.totalPages}` : ''} pag.`
+                        : ''}
                   </span>
                 </div>
                 <button
@@ -917,7 +943,7 @@ export function AiDrawer({
             ref={fileInputRef}
             type="file"
             multiple
-            accept="image/*,video/*,.txt,.md,.json,.xml,.musicxml,.abc"
+            accept="image/*,video/*,.pdf,.txt,.md,.json,.xml,.musicxml,.abc"
             hidden
             onChange={(e) => {
               if (e.target.files) {

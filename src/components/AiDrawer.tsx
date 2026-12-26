@@ -24,8 +24,8 @@ import {
   extractPdfPages,
   extractVideoFrames,
   formatBytes,
+  readAnyFileAttachment,
   readImageDataUrl,
-  readTextAttachment,
 } from './videoFrames'
 
 function formatErrorMessage(err: unknown, fallback: string): string {
@@ -436,13 +436,14 @@ export function AiDrawer({
             totalPages,
           })
         } else {
-          const { text, truncated } = await readTextAttachment(file)
+          const { text, truncated, previewUrl } = await readAnyFileAttachment(file)
           added.push({
             id,
             kind: 'file',
             name: file.name,
             size: file.size,
-            mimeType: file.type || 'text/plain',
+            mimeType: file.type || 'application/octet-stream',
+            ...(previewUrl ? { previewUrl } : {}),
             textContent: text,
             truncated,
           })
@@ -1171,7 +1172,6 @@ export function AiDrawer({
             ref={fileInputRef}
             type="file"
             multiple
-            accept="image/*,video/*,.pdf,.txt,.md,.json,.xml,.musicxml,.abc"
             hidden
             onChange={(e) => {
               if (e.target.files) {
@@ -1207,7 +1207,7 @@ export function AiDrawer({
                 className="ai-attach-btn"
                 onClick={() => fileInputRef.current?.click()}
                 disabled={attaching}
-                title="Allega immagine, video o file"
+                title="Allega qualsiasi file (.mscz, .mxl, .mid, PDF, immagini, video, binari)"
                 aria-label="Allega file"
               >
                 {attaching ? <span className="ai-spinner" /> : <PaperclipIcon />}

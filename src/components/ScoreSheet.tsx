@@ -1335,6 +1335,24 @@ export function ScoreSheet({
       let loaded: ScoreSnapshot
       if (nameLower.endsWith('.json')) {
         loaded = deserializeScoreJson(await file.text())
+      } else if (nameLower.endsWith('.mscz')) {
+        const [{ importFromMsczBytes }, arrayBuf] = await Promise.all([
+          import('../music/io/musescoreFile'),
+          file.arrayBuffer(),
+        ])
+        loaded = await importFromMsczBytes(new Uint8Array(arrayBuf), file.name)
+      } else if (nameLower.endsWith('.mscx')) {
+        const [{ importFromMscxXml }, text] = await Promise.all([
+          import('../music/io/musescoreFile'),
+          file.text(),
+        ])
+        loaded = importFromMscxXml(text, file.name)
+      } else if (nameLower.endsWith('.mxl')) {
+        const [{ importFromMxlBytes }, arrayBuf] = await Promise.all([
+          import('../music/io/musescoreFile'),
+          file.arrayBuffer(),
+        ])
+        loaded = await importFromMxlBytes(new Uint8Array(arrayBuf))
       } else if (nameLower.endsWith('.xml') || nameLower.endsWith('.musicxml')) {
         const [{ importFromMusicXml }, text] = await Promise.all([
           import('../music/io/musicXml'),
@@ -1348,7 +1366,10 @@ export function ScoreSheet({
         ])
         loaded = importFromMidiBytes(new Uint8Array(arrayBuf), file.name)
       } else {
-        pushToast('Formato non supportato. Usa .ms2.json, .musicxml, .xml o .mid.', 'error')
+        pushToast(
+          'Formato spartito non importabile direttamente. Usa .mscz, .mscx, .mxl, .musicxml, .mid o .ms2.json (oppure allegalo nella chat AI).',
+          'error',
+        )
         return
       }
       updateActiveScore(() => loaded)
@@ -1464,7 +1485,7 @@ export function ScoreSheet({
       <input
         ref={fileImportRef}
         type="file"
-        accept=".json,.musicxml,.xml,.mid,.midi"
+        accept=".json,.mscz,.mscx,.mxl,.musicxml,.xml,.mid,.midi"
         style={{ display: 'none' }}
         onChange={handleFileImport}
       />
@@ -1553,7 +1574,7 @@ export function ScoreSheet({
                   onClick={() => fileImportRef.current?.click()}
                 >
                   <ImportIcon size={15} />
-                  <span>Apri / Importa (.ms2.json, MusicXML, MIDI)…</span>
+                  <span>Apri / Importa (.mscz, .mxl, MusicXML, MIDI, .ms2.json)…</span>
                 </button>
                 <hr />
                 <button

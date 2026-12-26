@@ -1,5 +1,8 @@
+mod db;
+
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use db::{DbState, SaveMessagesInput, SaveScoreInput, ScoreRecord, ScoreSummary};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
@@ -8,10 +11,27 @@ use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{Manager, State};
 
 static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+#[derive(Clone)]
+struct CodexRuntimeCache {
+    bin: Option<PathBuf>,
+    version: Option<String>,
+    logged_in: bool,
+    status_text: Option<String>,
+    supports_ignore_user_config: bool,
+    supports_ignore_rules: bool,
+}
+
+static CODEX_CACHE: OnceLock<Mutex<Option<CodexRuntimeCache>>> = OnceLock::new();
+
+fn codex_cache_lock() -> &'static Mutex<Option<CodexRuntimeCache>> {
+    CODEX_CACHE.get_or_init(|| Mutex::new(None))
+}
 
 fn shared_http_client() -> Result<&'static reqwest::Client, String> {
     if let Some(client) = HTTP_CLIENT.get() {
@@ -20,6 +40,7 @@ fn shared_http_client() -> Result<&'static reqwest::Client, String> {
     let built = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
         .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_nodelay(true)
         .build()
         .map_err(|e| format!("Errore client HTTP: {e}"))?;
     Ok(HTTP_CLIENT.get_or_init(|| built))
@@ -142,14 +163,14 @@ Regole musicali fondamentali:
 - Espressione: `articulations`, `ornaments`, `lyric`, `set_staff_expression` (dinamiche `ppp`..`fff`, cambi chiave, testo), `add_spanner` (`crescendo`, `diminuendo`, `8va`, `8vb`, `pedal`).
 - `measureIndex`: 0-indexed (battuta 1 = 0).
 
-Buone pratiche con i tool:
-1. Puoi chiamare più tool nello stesso turno quando indipendenti (es. `set_score_metadata` + `add_voice`).
-2. Se aggiungi una voce con `add_voice`, attendi il `voiceId` restituito prima di scriverci sopra con `write_measures`.
-3. Dopo aver scritto battute, controlla i `totalBeats` restituiti da `write_measures` o chiama `validate_score`: se una battuta è `underfull`, `overfull` o ha terzine incomplete, correggila subito prima di dare la risposta finale.
-4. Quando hai finito (o per domande puramente teoriche), restituisci `toolCalls: []` e scrivi la risposta finale in `message`.
-5. Non usare mai comandi shell o filesystem di sistema: opera solo tramite i tool dello spartito elencati.
+Buone pratiche con i tool (VELOCITÀ):
+1. Riduci al minimo il numero di turni: chiama TUTTI i tool necessari nello STESSO turno (vengono eseguiti in sequenza esatta).
+2. Quando aggiungi voci con `add_voice`, passa un `voiceId` esplicito (es. `"soprano"`, `"bass"`, `"piano-rh"`) e usalo subito in `write_measures`, `set_staff_expression`, `add_spanner` e `play_score` nello STESSO turno senza attendere un turno extra.
+3. Non chiamare `get_score_state` se lo stato dello spartito è già incluso nel contesto del turno.
+4. `write_measures` restituisce già `valid` e `issues`: NON chiamare `validate_score` se `valid` è `true`. Correggi solo eventuali battute con `issues`.
+5. Non usare mai comandi shell o filesystem di sistema: opera solo tramite i tool dello spartito elencati."#;
 
-FORMATO RISPOSTA OBBLIGATORIO (JSON puro conforme allo schema):
+const CODEX_RESPONSE_FORMAT: &str = r#"FORMATO RISPOSTA OBBLIGATORIO (JSON puro conforme allo schema):
 - `message`: stringa (vuota `""` se stai ancora chiamando tool; testo finale in italiano quando `toolCalls` è vuoto).
 - `toolCalls`: array di `{ "id": "call_1", "name": "<nome_tool>", "argumentsJson": "<oggetto JSON serializzato come stringa>" }`."#;
 
@@ -264,7 +285,7 @@ struct ChatPayload {
     reasoning_effort: Option<String>,
     mode: Option<String>,
     messages: Vec<IncomingMessage>,
-    score_context: Value,
+    score_context: Option<Value>,
     tools: Option<Value>,
     api_key: Option<String>,
     api_base_url: Option<String>,
@@ -380,9 +401,16 @@ fn find_codex_binary() -> Option<PathBuf> {
     None
 }
 
-fn inspect_codex() -> (Option<PathBuf>, Option<String>, bool, Option<String>) {
+fn inspect_codex_fresh() -> CodexRuntimeCache {
     let Some(bin) = find_codex_binary() else {
-        return (None, None, false, None);
+        return CodexRuntimeCache {
+            bin: None,
+            version: None,
+            logged_in: false,
+            status_text: None,
+            supports_ignore_user_config: false,
+            supports_ignore_rules: false,
+        };
     };
     let ver_out = codex_command(&bin).arg("--version").output();
     let version = ver_out
@@ -406,7 +434,43 @@ fn inspect_codex() -> (Option<PathBuf>, Option<String>, bool, Option<String>) {
         Err(_) => (false, None),
     };
 
-    (Some(bin), version, logged_in, status_text)
+    let help_text = codex_command(&bin)
+        .args(["exec", "--help"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+
+    let cache = CodexRuntimeCache {
+        bin: Some(bin),
+        version,
+        logged_in,
+        status_text,
+        supports_ignore_user_config: help_text.contains("--ignore-user-config"),
+        supports_ignore_rules: help_text.contains("--ignore-rules"),
+    };
+
+    if let Ok(mut guard) = codex_cache_lock().lock() {
+        *guard = Some(cache.clone());
+    }
+    cache
+}
+
+fn inspect_codex_cached() -> CodexRuntimeCache {
+    if let Ok(guard) = codex_cache_lock().lock() {
+        if let Some(cached) = guard.as_ref() {
+            if cached.bin.is_some() && cached.logged_in {
+                return cached.clone();
+            }
+        }
+    }
+    inspect_codex_fresh()
+}
+
+fn invalidate_codex_cache() {
+    if let Ok(mut guard) = codex_cache_lock().lock() {
+        *guard = None;
+    }
 }
 
 fn make_temp_dir(prefix: &str) -> Result<PathBuf, String> {
@@ -438,24 +502,32 @@ fn save_data_url(data_url: &str, dir: &Path, base_name: &str) -> Option<PathBuf>
 
 fn build_prompt(
     messages: &[IncomingMessage],
-    score_context: &Value,
+    score_context: &Option<Value>,
     tools: &Option<Value>,
     mode: &str,
     img_dir: &Path,
 ) -> (String, Vec<PathBuf>) {
     let mut img_paths = Vec::new();
-    let mut parts = vec![SYSTEM_PROMPT.to_string(), String::new()];
+    let mut parts = vec![
+        SYSTEM_PROMPT.to_string(),
+        String::new(),
+        CODEX_RESPONSE_FORMAT.to_string(),
+        String::new(),
+    ];
     if mode == "plan" {
         parts.push(PLAN_MODE_PROMPT.to_string());
         parts.push(String::new());
     }
-    parts.push("--- CONTESTO SPARTITO ATTUALE (JSON) ---".to_string());
-    parts.push(score_context.to_string());
-    parts.push(String::new());
 
     if let Some(t) = tools {
         parts.push("--- TOOL DISPONIBILI (JSON SCHEMA) ---".to_string());
         parts.push(t.to_string());
+        parts.push(String::new());
+    }
+
+    if let Some(ctx) = score_context {
+        parts.push("--- CONTESTO SPARTITO ATTUALE (JSON) ---".to_string());
+        parts.push(ctx.to_string());
         parts.push(String::new());
     }
 
@@ -643,7 +715,7 @@ fn parse_codex_turn_output(raw: &str) -> ChatResponse {
 #[tauri::command]
 async fn ai_status() -> Result<AiStatus, String> {
     tauri::async_runtime::spawn_blocking(|| {
-        let (bin, version, logged_in, status_text) = inspect_codex();
+        let info = inspect_codex_fresh();
         let api_key = read_env_var("OPENAI_API_KEY").unwrap_or_default();
         let api_base_url = read_env_var("OPENAI_BASE_URL")
             .unwrap_or_else(|| DEFAULT_API_BASE_URL.to_string())
@@ -651,11 +723,11 @@ async fn ai_status() -> Result<AiStatus, String> {
             .to_string();
 
         AiStatus {
-            codex_installed: bin.is_some(),
-            codex_version: version,
-            codex_logged_in: logged_in,
-            codex_status_text: status_text,
-            codex_path: bin.map(|p| p.display().to_string()),
+            codex_installed: info.bin.is_some(),
+            codex_version: info.version,
+            codex_logged_in: info.logged_in,
+            codex_status_text: info.status_text,
+            codex_path: info.bin.map(|p| p.display().to_string()),
             api_key_configured: !api_key.trim().is_empty(),
             api_base_url,
         }
@@ -667,15 +739,17 @@ async fn ai_status() -> Result<AiStatus, String> {
 #[tauri::command]
 async fn ai_connect() -> Result<ConnectResult, String> {
     tauri::async_runtime::spawn_blocking(|| {
-        let (bin_opt, _, logged_in, status_text) = inspect_codex();
-        if logged_in {
+        let info = inspect_codex_fresh();
+        if info.logged_in {
             return ConnectResult {
                 ok: true,
-                message: status_text.unwrap_or_else(|| "Già autenticato con ChatGPT.".to_string()),
+                message: info
+                    .status_text
+                    .unwrap_or_else(|| "Già autenticato con ChatGPT.".to_string()),
             };
         }
 
-        let Some(bin) = bin_opt else {
+        let Some(bin) = info.bin else {
             // On macOS, launch official standalone installer in Terminal (no Node.js / npx needed!)
             if cfg!(target_os = "macos") {
                 let install_script = r#"curl -fsSL https://chatgpt.com/codex/install.sh | sh && "$HOME/.local/bin/codex" login"#;
@@ -781,17 +855,13 @@ fn read_codex_cached_models() -> Vec<AiModelInfo> {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        let fallback_default = reasoning_efforts
-                            .first()
+                        let preferred_fast = reasoning_efforts
+                            .iter()
+                            .find(|l| l.effort == "low")
+                            .or_else(|| reasoning_efforts.first())
                             .map(|l| l.effort.as_str())
-                            .unwrap_or("medium");
-                        let default_reasoning_effort = m
-                            .get("default_reasoning_level")
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| is_safe_reasoning_effort(s))
-                            .unwrap_or(fallback_default)
-                            .to_string();
+                            .unwrap_or("low");
+                        let default_reasoning_effort = preferred_fast.to_string();
                         items.push(AiModelInfo {
                             id: slug.to_string(),
                             label,
@@ -812,7 +882,7 @@ fn read_codex_cached_models() -> Vec<AiModelInfo> {
         .map(|s| AiModelInfo {
             id: (*s).to_string(),
             label: (*s).to_string(),
-            default_reasoning_effort: "medium".to_string(),
+            default_reasoning_effort: "low".to_string(),
             reasoning_efforts: default_reasoning_levels(),
         })
         .collect()
@@ -826,7 +896,7 @@ async fn ai_models(provider: String) -> Result<Vec<AiModelInfo>, String> {
             .map(|s| AiModelInfo {
                 id: (*s).to_string(),
                 label: (*s).to_string(),
-                default_reasoning_effort: "medium".to_string(),
+                default_reasoning_effort: "low".to_string(),
                 reasoning_efforts: if s.starts_with('o') {
                     default_reasoning_levels()
                 } else {
@@ -881,23 +951,25 @@ async fn run_openai_api_chat(payload: ChatPayload) -> Result<ChatResponse, Strin
         .trim()
         .to_string();
 
-    let system_text = format!(
-        "{}{}\n\nCONTESTO SPARTITO:\n{}",
-        SYSTEM_PROMPT,
-        if mode == "plan" {
-            format!("\n\n{PLAN_MODE_PROMPT}")
-        } else {
-            String::new()
-        },
-        payload.score_context
-    );
+    // Keep system prompt static across agent loop steps so provider prefix caching hits!
+    let system_text = if mode == "plan" {
+        format!("{SYSTEM_PROMPT}\n\n{PLAN_MODE_PROMPT}")
+    } else {
+        SYSTEM_PROMPT.to_string()
+    };
 
     let mut api_messages: Vec<Value> = vec![json!({
         "role": "system",
         "content": system_text,
     })];
 
-    for msg in &payload.messages {
+    let mut score_ctx_attached = payload.score_context.is_none();
+    let last_user_idx = payload
+        .messages
+        .iter()
+        .rposition(|m| m.role == "user");
+
+    for (msg_idx, msg) in payload.messages.iter().enumerate() {
         if msg.role == "tool" {
             api_messages.push(json!({
                 "role": "tool",
@@ -933,6 +1005,15 @@ async fn run_openai_api_chat(payload: ChatPayload) -> Result<ChatResponse, Strin
         }
 
         let mut content_parts: Vec<Value> = Vec::new();
+        if !score_ctx_attached && last_user_idx == Some(msg_idx) {
+            if let Some(ctx) = &payload.score_context {
+                content_parts.push(json!({
+                    "type": "text",
+                    "text": format!("[CONTESTO SPARTITO]\n{ctx}")
+                }));
+                score_ctx_attached = true;
+            }
+        }
         if !msg.content.is_empty() {
             content_parts.push(json!({ "type": "text", "text": msg.content }));
         }
@@ -1130,11 +1211,11 @@ async fn ai_chat(payload: ChatPayload) -> Result<ChatResponse, String> {
     let tools = payload.tools;
 
     let raw_reply = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-        let (bin_opt, _, logged_in, _) = inspect_codex();
-        let bin = bin_opt.ok_or_else(|| {
+        let info = inspect_codex_cached();
+        let bin = info.bin.ok_or_else(|| {
             "CLI `codex` non trovato. Premi 'Collega' per installarlo e accedere con ChatGPT.".to_string()
         })?;
-        if !logged_in {
+        if !info.logged_in {
             return Err("ChatGPT non collegato. Premi 'Collega' nel pannello AI.".to_string());
         }
 
@@ -1165,6 +1246,13 @@ async fn ai_chat(payload: ChatPayload) -> Result<ChatResponse, String> {
                 "-o",
             ])
             .arg(&out_file);
+
+            if info.supports_ignore_user_config {
+                cmd.arg("--ignore-user-config");
+            }
+            if info.supports_ignore_rules {
+                cmd.arg("--ignore-rules");
+            }
 
             if use_schema {
                 cmd.arg("--output-schema").arg(&schema_file);
@@ -1216,6 +1304,9 @@ async fn ai_chat(payload: ChatPayload) -> Result<ChatResponse, String> {
             } else {
                 format!("codex terminato con codice {:?}", output.status.code())
             };
+            if raw_err.to_lowercase().contains("login") || raw_err.to_lowercase().contains("auth") {
+                invalidate_codex_cache();
+            }
             let chars: Vec<char> = raw_err.chars().collect();
             let tail: String = if chars.len() > 800 {
                 format!("…{}", chars[chars.len() - 800..].iter().collect::<String>())
@@ -1235,14 +1326,74 @@ async fn ai_chat(payload: ChatPayload) -> Result<ChatResponse, String> {
     Ok(parse_codex_turn_output(&raw_reply))
 }
 
+#[tauri::command]
+fn db_list_scores(db: State<'_, DbState>) -> Result<Vec<ScoreSummary>, String> {
+    let conn = db
+        .0
+        .lock()
+        .map_err(|_| "Lock database SQLite non disponibile".to_string())?;
+    db::list_scores(&conn)
+}
+
+#[tauri::command]
+fn db_get_score(db: State<'_, DbState>, id: String) -> Result<Option<ScoreRecord>, String> {
+    let conn = db
+        .0
+        .lock()
+        .map_err(|_| "Lock database SQLite non disponibile".to_string())?;
+    db::get_score(&conn, &id)
+}
+
+#[tauri::command]
+fn db_save_score(db: State<'_, DbState>, input: SaveScoreInput) -> Result<ScoreSummary, String> {
+    let conn = db
+        .0
+        .lock()
+        .map_err(|_| "Lock database SQLite non disponibile".to_string())?;
+    db::save_score(&conn, input)
+}
+
+#[tauri::command]
+fn db_save_messages(db: State<'_, DbState>, input: SaveMessagesInput) -> Result<(), String> {
+    let mut conn = db
+        .0
+        .lock()
+        .map_err(|_| "Lock database SQLite non disponibile".to_string())?;
+    db::save_messages(&mut conn, input)
+}
+
+#[tauri::command]
+fn db_delete_score(db: State<'_, DbState>, id: String) -> Result<bool, String> {
+    let conn = db
+        .0
+        .lock()
+        .map_err(|_| "Lock database SQLite non disponibile".to_string())?;
+    db::delete_score(&conn, &id)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .setup(|app| {
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|e| format!("Impossibile risolvere app_data_dir: {e}"))?;
+            let db_path = data_dir.join("musescore.db");
+            let conn = db::init_connection(&db_path)?;
+            app.manage(DbState(Mutex::new(conn)));
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             ai_status,
             ai_connect,
             ai_models,
-            ai_chat
+            ai_chat,
+            db_list_scores,
+            db_get_score,
+            db_save_score,
+            db_save_messages,
+            db_delete_score
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -36,7 +36,7 @@ const CODEX_MODELS: ModelInfo[] = [
 ].map((id) => ({
   id,
   label: id,
-  defaultReasoningEffort: 'medium',
+  defaultReasoningEffort: 'low',
   reasoningEfforts: DEFAULT_REASONING_LEVELS,
 }))
 
@@ -57,7 +57,7 @@ const API_FALLBACK_MODELS: ModelInfo[] = [
 ].map((id) => ({
   id,
   label: id,
-  defaultReasoningEffort: 'medium',
+  defaultReasoningEffort: 'low',
   reasoningEfforts: id.startsWith('o') ? DEFAULT_REASONING_LEVELS : [],
 }))
 
@@ -82,11 +82,12 @@ Regole musicali fondamentali:
 - Espressione: \`articulations\`, \`ornaments\`, \`lyric\`, \`set_staff_expression\` (dinamiche \`ppp\`..\`fff\`, cambi chiave, testo), \`add_spanner\` (\`crescendo\`, \`diminuendo\`, \`8va\`, \`8vb\`, \`pedal\`).
 - \`measureIndex\`: 0-indexed (battuta 1 = 0).
 
-Buone pratiche con i tool:
-1. Puoi chiamare più tool nello stesso turno quando indipendenti (es. \`set_score_metadata\` + \`add_voice\`).
-2. Se aggiungi una voce con \`add_voice\`, attendi il \`voiceId\` restituito prima di scriverci sopra con \`write_measures\`.
-3. Dopo aver scritto battute, controlla i \`totalBeats\` restituiti da \`write_measures\` o chiama \`validate_score\`: se una battuta è \`underfull\`, \`overfull\` o ha terzine incomplete, correggila subito prima di dare la risposta finale.
-4. Non usare mai comandi shell o filesystem di sistema: opera solo tramite i tool dello spartito.`.trim()
+Buone pratiche con i tool (VELOCITÀ):
+1. Riduci al minimo il numero di turni: chiama TUTTI i tool necessari nello STESSO turno (vengono eseguiti in sequenza esatta).
+2. Quando aggiungi voci con \`add_voice\`, passa un \`voiceId\` esplicito (es. \`"soprano"\`, \`"bass"\`, \`"piano-rh"\`) e usalo subito in \`write_measures\`, \`set_staff_expression\`, \`add_spanner\` e \`play_score\` nello STESSO turno senza attendere un turno extra.
+3. Non chiamare \`get_score_state\` se lo stato dello spartito è già incluso nel contesto del turno.
+4. \`write_measures\` restituisce già \`valid\` e \`issues\`: NON chiamare \`validate_score\` se \`valid\` è \`true\`. Correggi solo eventuali battute con \`issues\`.
+5. Non usare mai comandi shell o filesystem di sistema: opera solo tramite i tool dello spartito.`.trim()
 
 const PLAN_MODE_PROMPT = `--- MODALITÀ PLAN ATTIVA ---
 In questo turno sei in MODALITÀ PLAN (pianificazione guidata, sola lettura sullo spartito).
@@ -157,7 +158,7 @@ interface ChatRequestBody {
   reasoningEffort?: string
   mode?: 'execute' | 'plan'
   messages: IncomingMessageItem[]
-  scoreContext: unknown
+  scoreContext?: unknown
   tools?: IncomingToolDef[]
   apiKey?: string
   apiBaseUrl?: string
@@ -227,19 +228,15 @@ function readCodexCachedModels(): ModelInfo[] {
           effort: l.effort!.trim(),
           description: typeof l.description === 'string' ? l.description.trim() : '',
         }))
-      const fallbackDefault = levels[0]?.effort || 'medium'
-      const defaultEffort =
-        typeof m.default_reasoning_level === 'string' &&
-        isSafeReasoningEffort(m.default_reasoning_level.trim())
-          ? m.default_reasoning_level.trim()
-          : fallbackDefault
+      const preferredFast =
+        levels.find((l) => l.effort === 'low')?.effort || levels[0]?.effort || 'low'
       items.push({
         id: slug,
         label:
           typeof m.display_name === 'string' && m.display_name.trim()
             ? m.display_name.trim()
             : slug,
-        defaultReasoningEffort: defaultEffort,
+        defaultReasoningEffort: preferredFast,
         reasoningEfforts: levels,
       })
     }
@@ -249,12 +246,21 @@ function readCodexCachedModels(): ModelInfo[] {
   }
 }
 
-function getCodexStatus(): {
+interface CodexStatusCache {
   installed: boolean
   version?: string
   loggedIn: boolean
   statusText?: string
-} {
+  supportsIgnoreUserConfig: boolean
+  supportsIgnoreRules: boolean
+}
+
+let cachedCodexStatus: CodexStatusCache | null = null
+
+function getCodexStatus(forceRefresh = false): CodexStatusCache {
+  if (!forceRefresh && cachedCodexStatus?.installed && cachedCodexStatus.loggedIn) {
+    return cachedCodexStatus
+  }
   const isWin = process.platform === 'win32'
   const ver = spawnSync('codex', ['--version'], {
     encoding: 'utf-8',
@@ -262,7 +268,13 @@ function getCodexStatus(): {
     timeout: 5000,
   })
   if (ver.error || ver.status !== 0) {
-    return { installed: false, loggedIn: false }
+    cachedCodexStatus = {
+      installed: false,
+      loggedIn: false,
+      supportsIgnoreUserConfig: false,
+      supportsIgnoreRules: false,
+    }
+    return cachedCodexStatus
   }
   const version = (ver.stdout || '').trim()
   const login = spawnSync('codex', ['login', 'status'], {
@@ -272,7 +284,21 @@ function getCodexStatus(): {
   })
   const statusText = `${login.stdout || ''}${login.stderr || ''}`.trim()
   const loggedIn = login.status === 0 && /logged in/i.test(statusText)
-  return { installed: true, version, loggedIn, statusText }
+  const help = spawnSync('codex', ['exec', '--help'], {
+    encoding: 'utf-8',
+    shell: isWin,
+    timeout: 5000,
+  })
+  const helpOut = help.stdout || ''
+  cachedCodexStatus = {
+    installed: true,
+    version,
+    loggedIn,
+    statusText,
+    supportsIgnoreUserConfig: helpOut.includes('--ignore-user-config'),
+    supportsIgnoreRules: helpOut.includes('--ignore-rules'),
+  }
+  return cachedCodexStatus
 }
 
 function saveDataUrlToFile(dataUrl: string, dir: string, baseName: string): string | null {
@@ -290,6 +316,7 @@ function runCodexExec(
   prompt: string,
   imagePaths: string[],
   useOutputSchema: boolean,
+  codexInfo: CodexStatusCache,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ms-codex-out-'))
@@ -309,6 +336,12 @@ function runCodexExec(
       '-o',
       outFile,
     ]
+    if (codexInfo.supportsIgnoreUserConfig) {
+      args.push('--ignore-user-config')
+    }
+    if (codexInfo.supportsIgnoreRules) {
+      args.push('--ignore-rules')
+    }
     if (useOutputSchema) {
       args.push('--output-schema', schemaFile)
     }
@@ -393,14 +426,17 @@ function buildCodexPrompt(
     '- `message`: stringa (vuota "" se stai chiamando tool; testo finale in italiano quando toolCalls è vuoto).',
     '- `toolCalls`: array di { "id": "call_1", "name": "<nome_tool>", "argumentsJson": "<oggetto JSON serializzato come stringa>" }.',
     '',
-    '--- CONTESTO SPARTITO ATTUALE (JSON) ---',
-    JSON.stringify(scoreContext),
-    '',
   ]
 
   if (tools && tools.length > 0) {
     parts.push('--- TOOL DISPONIBILI (JSON SCHEMA) ---')
     parts.push(JSON.stringify(tools))
+    parts.push('')
+  }
+
+  if (scoreContext !== undefined && scoreContext !== null) {
+    parts.push('--- CONTESTO SPARTITO ATTUALE (JSON) ---')
+    parts.push(JSON.stringify(scoreContext))
     parts.push('')
   }
 
@@ -529,7 +565,7 @@ function aiBridgePlugin(env: Record<string, string>): Plugin {
 
         try {
           if (url === '/api/ai/status' && req.method === 'GET') {
-            const codex = getCodexStatus()
+            const codex = getCodexStatus(true)
             sendJson(res, 200, {
               codexInstalled: codex.installed,
               codexVersion: codex.version,
@@ -542,7 +578,7 @@ function aiBridgePlugin(env: Record<string, string>): Plugin {
           }
 
           if (url === '/api/ai/connect' && req.method === 'POST') {
-            const codex = getCodexStatus()
+            const codex = getCodexStatus(true)
             if (!codex.installed) {
               sendJson(res, 200, {
                 ok: false,
@@ -666,6 +702,7 @@ function aiBridgePlugin(env: Record<string, string>): Plugin {
                   prompt,
                   imagePaths,
                   useSchema,
+                  codex,
                 )
                 const parsed = parseCodexTurnOutput(rawReply)
                 sendJson(res, 200, parsed)
@@ -690,14 +727,25 @@ function aiBridgePlugin(env: Record<string, string>): Plugin {
               return
             }
 
+            // Keep system message static across steps so provider prefix caching hits
             const apiMessages: Array<Record<string, unknown>> = [
               {
                 role: 'system',
-                content: `${SYSTEM_PROMPT}${mode === 'plan' ? `\n\n${PLAN_MODE_PROMPT}` : ''}\n\nCONTESTO SPARTITO:\n${JSON.stringify(body.scoreContext)}`,
+                content: `${SYSTEM_PROMPT}${mode === 'plan' ? `\n\n${PLAN_MODE_PROMPT}` : ''}`,
               },
             ]
 
-            for (const msg of messages) {
+            let scoreCtxAttached = body.scoreContext === undefined || body.scoreContext === null
+            let lastUserIdx = -1
+            for (let i = messages.length - 1; i >= 0; i--) {
+              if (messages[i].role === 'user') {
+                lastUserIdx = i
+                break
+              }
+            }
+
+            for (let idx = 0; idx < messages.length; idx++) {
+              const msg = messages[idx]
               if (msg.role === 'tool') {
                 apiMessages.push({
                   role: 'tool',
@@ -723,6 +771,13 @@ function aiBridgePlugin(env: Record<string, string>): Plugin {
               }
 
               const contentParts: Array<Record<string, unknown>> = []
+              if (!scoreCtxAttached && idx === lastUserIdx) {
+                contentParts.push({
+                  type: 'text',
+                  text: `[CONTESTO SPARTITO]\n${JSON.stringify(body.scoreContext)}`,
+                })
+                scoreCtxAttached = true
+              }
               if (msg.content) {
                 contentParts.push({ type: 'text', text: msg.content })
               }
@@ -858,6 +913,347 @@ function aiBridgePlugin(env: Record<string, string>): Plugin {
   }
 }
 
+interface NodeSqliteStatement {
+  all: (...args: unknown[]) => Array<Record<string, unknown>>
+  get: (...args: unknown[]) => Record<string, unknown> | undefined
+  run: (...args: unknown[]) => { changes?: number }
+}
+
+interface NodeSqliteDatabase {
+  exec: (sql: string) => void
+  prepare: (sql: string) => NodeSqliteStatement
+}
+
+function extractSnapshotMeta(snapshot: Record<string, unknown>) {
+  const title =
+    typeof snapshot.title === 'string' && snapshot.title.trim()
+      ? snapshot.title.trim()
+      : 'Senza titolo'
+  const subtitle = typeof snapshot.subtitle === 'string' ? snapshot.subtitle.trim() : ''
+  const composer = typeof snapshot.composer === 'string' ? snapshot.composer.trim() : ''
+  const tempo =
+    typeof snapshot.tempo === 'string' && snapshot.tempo.trim()
+      ? snapshot.tempo.trim()
+      : typeof snapshot.tempo === 'number'
+        ? String(snapshot.tempo)
+        : '120'
+  const voicesCount = Array.isArray(snapshot.voices) ? Math.max(1, snapshot.voices.length) : 1
+  const pageCount =
+    typeof snapshot.pageCount === 'number' && Number.isFinite(snapshot.pageCount)
+      ? Math.max(1, Math.round(snapshot.pageCount))
+      : 1
+  const measuresObj =
+    snapshot.measures && typeof snapshot.measures === 'object'
+      ? (snapshot.measures as Record<string, unknown>)
+      : {}
+  let nonEmptyMeasures = 0
+  for (const val of Object.values(measuresObj)) {
+    if (Array.isArray(val) && val.length > 0) nonEmptyMeasures++
+  }
+  return { title, subtitle, composer, tempo, voicesCount, pageCount, nonEmptyMeasures }
+}
+
+function sqliteDevBridgePlugin(): Plugin {
+  let dbPromise: Promise<NodeSqliteDatabase> | null = null
+
+  async function getDb(): Promise<NodeSqliteDatabase> {
+    if (!dbPromise) {
+      dbPromise = (async () => {
+        const sqliteMod = (await import('node:sqlite')) as {
+          DatabaseSync: new (filename: string) => NodeSqliteDatabase
+        }
+        const dir = path.join(process.cwd(), '.musescore2')
+        fs.mkdirSync(dir, { recursive: true })
+        const db = new sqliteMod.DatabaseSync(path.join(dir, 'musescore.db'))
+        db.exec(`
+          PRAGMA foreign_keys = ON;
+          PRAGMA journal_mode = WAL;
+          PRAGMA synchronous = NORMAL;
+
+          CREATE TABLE IF NOT EXISTS scores (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            subtitle TEXT NOT NULL DEFAULT '',
+            composer TEXT NOT NULL DEFAULT '',
+            tempo TEXT NOT NULL DEFAULT '120',
+            voices_count INTEGER NOT NULL DEFAULT 1,
+            page_count INTEGER NOT NULL DEFAULT 1,
+            non_empty_measures INTEGER NOT NULL DEFAULT 0,
+            snapshot_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
+
+          CREATE TABLE IF NOT EXISTS chat_messages (
+            id TEXT PRIMARY KEY,
+            score_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            mode TEXT,
+            payload_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            seq INTEGER NOT NULL,
+            FOREIGN KEY (score_id) REFERENCES scores(id) ON DELETE CASCADE
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_scores_updated_at
+            ON scores(updated_at DESC);
+
+          CREATE INDEX IF NOT EXISTS idx_chat_messages_score_seq
+            ON chat_messages(score_id, seq ASC);
+        `)
+        return db
+      })()
+    }
+    return dbPromise
+  }
+
+  const mapSummary = (row: Record<string, unknown>) => ({
+    id: String(row.id),
+    title: String(row.title),
+    subtitle: String(row.subtitle ?? ''),
+    composer: String(row.composer ?? ''),
+    tempo: String(row.tempo ?? '120'),
+    voicesCount: Number(row.voices_count ?? 1),
+    pageCount: Number(row.page_count ?? 1),
+    nonEmptyMeasures: Number(row.non_empty_measures ?? 0),
+    messageCount: Number(row.message_count ?? 0),
+    createdAt: Number(row.created_at ?? 0),
+    updatedAt: Number(row.updated_at ?? 0),
+  })
+
+  const upsertScore = (
+    db: NodeSqliteDatabase,
+    id: string,
+    snapshot: Record<string, unknown>,
+    createdAt?: number,
+  ) => {
+    const now = Date.now()
+    const meta = extractSnapshotMeta(snapshot)
+    const snapshotJson = JSON.stringify(snapshot)
+    db.prepare(`
+      INSERT INTO scores (
+        id, title, subtitle, composer, tempo,
+        voices_count, page_count, non_empty_measures,
+        snapshot_json, created_at, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        title = excluded.title,
+        subtitle = excluded.subtitle,
+        composer = excluded.composer,
+        tempo = excluded.tempo,
+        voices_count = excluded.voices_count,
+        page_count = excluded.page_count,
+        non_empty_measures = excluded.non_empty_measures,
+        snapshot_json = excluded.snapshot_json,
+        updated_at = excluded.updated_at
+    `).run(
+      id,
+      meta.title,
+      meta.subtitle,
+      meta.composer,
+      meta.tempo,
+      meta.voicesCount,
+      meta.pageCount,
+      meta.nonEmptyMeasures,
+      snapshotJson,
+      createdAt ?? now,
+      now,
+    )
+    const row = db
+      .prepare(`
+        SELECT
+          s.id, s.title, s.subtitle, s.composer, s.tempo,
+          s.voices_count, s.page_count, s.non_empty_measures,
+          (SELECT COUNT(*) FROM chat_messages m WHERE m.score_id = s.id) AS message_count,
+          s.created_at, s.updated_at
+        FROM scores s
+        WHERE s.id = ?
+      `)
+      .get(id)
+    return row ? mapSummary(row) : null
+  }
+
+  return {
+    name: 'musescore-sqlite-dev-bridge',
+    configureServer(server) {
+      server.middlewares.use(async (req, res, next) => {
+        const rawUrl = req.url || ''
+        const [pathname, query = ''] = rawUrl.split('?')
+        if (!pathname.startsWith('/api/db/')) {
+          next()
+          return
+        }
+
+        try {
+          const db = await getDb()
+
+          if (pathname === '/api/db/scores' && req.method === 'GET') {
+            const rows = db
+              .prepare(`
+                SELECT
+                  s.id, s.title, s.subtitle, s.composer, s.tempo,
+                  s.voices_count, s.page_count, s.non_empty_measures,
+                  (SELECT COUNT(*) FROM chat_messages m WHERE m.score_id = s.id) AS message_count,
+                  s.created_at, s.updated_at
+                FROM scores s
+                ORDER BY s.updated_at DESC
+              `)
+              .all()
+            sendJson(res, 200, rows.map(mapSummary))
+            return
+          }
+
+          if (pathname === '/api/db/score' && req.method === 'GET') {
+            const id = new URLSearchParams(query).get('id')?.trim() || ''
+            if (!id) {
+              sendJson(res, 400, { error: 'ID mancante' })
+              return
+            }
+            const row = db
+              .prepare(`
+                SELECT
+                  s.id, s.title, s.subtitle, s.composer, s.tempo,
+                  s.voices_count, s.page_count, s.non_empty_measures,
+                  (SELECT COUNT(*) FROM chat_messages m WHERE m.score_id = s.id) AS message_count,
+                  s.created_at, s.updated_at, s.snapshot_json
+                FROM scores s
+                WHERE s.id = ?
+              `)
+              .get(id)
+            if (!row) {
+              sendJson(res, 404, { error: 'Spartito non trovato' })
+              return
+            }
+            const msgRows = db
+              .prepare(`
+                SELECT payload_json
+                FROM chat_messages
+                WHERE score_id = ?
+                ORDER BY seq ASC, created_at ASC
+              `)
+              .all(id)
+            const messages = msgRows
+              .map((r) => {
+                try {
+                  return JSON.parse(String(r.payload_json))
+                } catch {
+                  return null
+                }
+              })
+              .filter(Boolean)
+            sendJson(res, 200, {
+              summary: mapSummary(row),
+              snapshot: JSON.parse(String(row.snapshot_json)),
+              messages,
+            })
+            return
+          }
+
+          if (pathname === '/api/db/scores' && req.method === 'POST') {
+            const body = (await readJsonBody(req)) as {
+              id?: string
+              snapshot?: Record<string, unknown>
+              createdAt?: number
+            }
+            const id = typeof body.id === 'string' ? body.id.trim() : ''
+            if (!id || !body.snapshot || typeof body.snapshot !== 'object') {
+              sendJson(res, 400, { error: 'Payload spartito non valido' })
+              return
+            }
+            const summary = upsertScore(db, id, body.snapshot, body.createdAt)
+            sendJson(res, 200, summary)
+            return
+          }
+
+          if (pathname === '/api/db/messages' && req.method === 'POST') {
+            const body = (await readJsonBody(req)) as {
+              scoreId?: string
+              messages?: Array<Record<string, unknown>>
+              snapshot?: Record<string, unknown>
+            }
+            const scoreId = typeof body.scoreId === 'string' ? body.scoreId.trim() : ''
+            const messages = Array.isArray(body.messages) ? body.messages : []
+            if (!scoreId) {
+              sendJson(res, 400, { error: 'scoreId mancante' })
+              return
+            }
+            const existing = db.prepare('SELECT 1 FROM scores WHERE id = ?').get(scoreId)
+            if (!existing) {
+              if (body.snapshot && typeof body.snapshot === 'object') {
+                upsertScore(db, scoreId, body.snapshot)
+              } else {
+                sendJson(res, 404, { error: 'Spartito non trovato' })
+                return
+              }
+            }
+            const now = Date.now()
+            db.exec('BEGIN')
+            try {
+              db.prepare('DELETE FROM chat_messages WHERE score_id = ?').run(scoreId)
+              const insertStmt = db.prepare(`
+                INSERT INTO chat_messages (
+                  id, score_id, role, content, mode, payload_json, created_at, seq
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+              `)
+              for (let i = 0; i < messages.length; i++) {
+                const msg = messages[i]
+                const msgId =
+                  typeof msg.id === 'string' && msg.id.trim()
+                    ? msg.id.trim()
+                    : `${scoreId}-m-${i}`
+                const role = typeof msg.role === 'string' ? msg.role : 'assistant'
+                const content = typeof msg.content === 'string' ? msg.content : ''
+                const mode = typeof msg.mode === 'string' ? msg.mode : null
+                const createdAt =
+                  typeof msg.createdAt === 'number' && Number.isFinite(msg.createdAt)
+                    ? Math.round(msg.createdAt)
+                    : now
+                insertStmt.run(
+                  msgId,
+                  scoreId,
+                  role,
+                  content,
+                  mode,
+                  JSON.stringify(msg),
+                  createdAt,
+                  i,
+                )
+              }
+              db.prepare('UPDATE scores SET updated_at = ? WHERE id = ?').run(now, scoreId)
+              db.exec('COMMIT')
+            } catch (err) {
+              db.exec('ROLLBACK')
+              throw err
+            }
+            sendJson(res, 200, { ok: true })
+            return
+          }
+
+          if (pathname === '/api/db/score' && req.method === 'DELETE') {
+            const id = new URLSearchParams(query).get('id')?.trim() || ''
+            if (!id) {
+              sendJson(res, 400, { error: 'ID mancante' })
+              return
+            }
+            const info = db.prepare('DELETE FROM scores WHERE id = ?').run(id)
+            sendJson(res, 200, { deleted: Number(info.changes ?? 0) > 0 })
+            return
+          }
+
+          sendJson(res, 404, { error: 'Endpoint DB non trovato' })
+        } catch (err) {
+          sendJson(res, 500, {
+            error: err instanceof Error ? err.message : 'Errore SQLite',
+          })
+        }
+      })
+    },
+  }
+}
+
 // https://vite.dev/config/
 export default defineConfig(({ command, mode }) => {
   const env = loadEnv(mode, process.cwd(), '')
@@ -867,10 +1263,11 @@ export default defineConfig(({ command, mode }) => {
       react(),
       ...(command === 'build' ? [babel({ presets: [reactCompilerPreset()] })] : []),
       aiBridgePlugin(env),
+      sqliteDevBridgePlugin(),
     ],
     server: {
       watch: {
-        ignored: ['**/src-tauri/**'],
+        ignored: ['**/src-tauri/**', '**/.musescore2/**'],
       },
       warmup: {
         clientFiles: ['./src/main.tsx'],

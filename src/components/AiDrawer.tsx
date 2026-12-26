@@ -39,6 +39,8 @@ interface AiDrawerProps {
   open: boolean
   onClose: () => void
   scoreController: ScoreController
+  messages: AiMessage[]
+  onMessagesChange: (next: AiMessage[]) => void
   hasDraft: boolean
   viewingOriginal: boolean
   onToggleViewingOriginal: () => void
@@ -77,6 +79,16 @@ function SparkleIcon() {
   return (
     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <path d="M12 3l1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3L12 3z" />
+    </svg>
+  )
+}
+
+function TrashMiniIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M3 6h18" />
+      <path d="M8 6V4.5A1.5 1.5 0 0 1 9.5 3h5A1.5 1.5 0 0 1 16 4.5V6" />
+      <path d="M18.5 6l-.8 13a2 2 0 0 1-2 1.88H8.3a2 2 0 0 1-2-1.88L5.5 6" />
     </svg>
   )
 }
@@ -226,6 +238,8 @@ export function AiDrawer({
   open,
   onClose,
   scoreController,
+  messages,
+  onMessagesChange,
   hasDraft,
   viewingOriginal,
   onToggleViewingOriginal,
@@ -253,11 +267,11 @@ export function AiDrawer({
   const [connecting, setConnecting] = useState(false)
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
 
-  const [messages, setMessages] = useState<AiMessage[]>([])
   const [input, setInput] = useState('')
   const [attachments, setAttachments] = useState<AiAttachment[]>([])
   const [attaching, setAttaching] = useState(false)
   const [sending, setSending] = useState(false)
+  const [elapsedSec, setElapsedSec] = useState(0)
   const [liveToolLogs, setLiveToolLogs] = useState<AiToolExecutionLog[]>([])
   const [liveStep, setLiveStep] = useState(0)
   const [error, setError] = useState<string | null>(null)
@@ -267,6 +281,7 @@ export function AiDrawer({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const listEndRef = useRef<HTMLDivElement | null>(null)
   const abortRef = useRef<AbortController | null>(null)
+  const liveToolLogsRef = useRef<AiToolExecutionLog[]>([])
 
   const model = useMemo(() => {
     const saved = modelByProvider[provider]
@@ -352,6 +367,15 @@ export function AiDrawer({
   useEffect(() => {
     listEndRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages, sending])
+
+  useEffect(() => {
+    if (!sending) return
+    const startedAt = Date.now()
+    const id = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - startedAt) / 1000))
+    }, 1000)
+    return () => window.clearInterval(id)
+  }, [sending])
 
   useEffect(() => {
     const el = textareaRef.current
@@ -477,12 +501,14 @@ export function AiDrawer({
 
     const baseHistory = options?.baseMessages ?? messages
     const nextHistory = [...baseHistory, userMsg]
-    setMessages(nextHistory)
+    onMessagesChange(nextHistory)
     if (overrideText === undefined) {
       setInput('')
       setAttachments([])
     }
     setSending(true)
+    setElapsedSec(0)
+    liveToolLogsRef.current = []
     setLiveToolLogs([])
     setLiveStep(1)
     setError(null)
@@ -491,45 +517,71 @@ export function AiDrawer({
     abortRef.current = ac
 
     try {
+      const lastIndex = nextHistory.length - 1
       const result = await runAiAgentTurn({
         provider,
         model,
         reasoningEffort: reasoningLevels.length > 0 ? effectiveReasoningEffort : undefined,
         mode: effectiveMode,
-        history: nextHistory.map((m) => {
+        history: nextHistory.map((m, idx) => {
           let content = m.content
           if (!content && m.planQuestions) {
             content = `Ho posto ${m.planQuestions.questions.length} domande di pianificazione:\n${m.planQuestions.questions.map((q, i) => `${i + 1}. ${q.question}`).join('\n')}`
           } else if (!content && m.proposedPlan) {
             content = `Piano proposto: ${m.proposedPlan.title}\n${m.proposedPlan.summary}\n${m.proposedPlan.steps.map((s, i) => `${i + 1}. ${s}`).join('\n')}`
           }
+
+          // Only send heavy binary payloads (images, video frames, PDF pages) for the active turn;
+          // older turns keep compact text references so follow-up messages stay fast.
+          const isCurrentTurn = idx === lastIndex
+          if (!isCurrentTurn && m.attachments && m.attachments.length > 0) {
+            const notes = m.attachments
+              .map((a) => `[Allegato precedente: ${a.name}]`)
+              .join(' ')
+            content = content ? `${content}\n${notes}` : notes
+          }
+
+          const wireAttachments = isCurrentTurn
+            ? m.attachments?.map((a) => ({
+                kind: a.kind,
+                name: a.name,
+                dataUrl: a.dataUrl,
+                frames: a.frames?.map((f) => ({
+                  timestampLabel: f.timestampLabel,
+                  dataUrl: f.dataUrl,
+                })),
+                textContent: a.textContent,
+                truncated: a.truncated,
+                durationSec: a.durationSec,
+              }))
+            : m.attachments
+                ?.filter((a) => a.kind === 'file' && a.textContent)
+                .map((a) => ({
+                  kind: a.kind,
+                  name: a.name,
+                  textContent: a.textContent,
+                  truncated: a.truncated,
+                }))
+
           return {
             role: m.role,
             content,
-            attachments: m.attachments?.map((a) => ({
-              kind: a.kind,
-              name: a.name,
-              dataUrl: a.dataUrl,
-              frames: a.frames?.map((f) => ({
-                timestampLabel: f.timestampLabel,
-                dataUrl: f.dataUrl,
-              })),
-              textContent: a.textContent,
-              truncated: a.truncated,
-              durationSec: a.durationSec,
-            })),
+            ...(wireAttachments && wireAttachments.length > 0
+              ? { attachments: wireAttachments }
+              : {}),
           }
         }),
         controller: scoreController,
         signal: ac.signal,
         onToolLogsChange: (logs, step) => {
+          liveToolLogsRef.current = logs
           setLiveToolLogs(logs)
           setLiveStep(step)
         },
       })
 
-      setMessages((prev) => [
-        ...prev,
+      onMessagesChange([
+        ...nextHistory,
         {
           id: `m-${Date.now()}-a`,
           role: 'assistant',
@@ -547,13 +599,13 @@ export function AiDrawer({
       ])
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
-        setMessages((prev) => [
-          ...prev,
+        onMessagesChange([
+          ...nextHistory,
           {
             id: `m-${Date.now()}-a`,
             role: 'assistant',
             content: 'Operazione interrotta.',
-            toolLogs: liveToolLogs.length > 0 ? liveToolLogs : undefined,
+            toolLogs: liveToolLogsRef.current.length > 0 ? liveToolLogsRef.current : undefined,
             createdAt: Date.now(),
           },
         ])
@@ -562,7 +614,9 @@ export function AiDrawer({
       }
     } finally {
       abortRef.current = null
+      liveToolLogsRef.current = []
       setSending(false)
+      setElapsedSec(0)
       setLiveToolLogs([])
       setLiveStep(0)
     }
@@ -578,7 +632,7 @@ export function AiDrawer({
         ? { ...m, planQuestions: { ...m.planQuestions, answered: true, answers } }
         : m,
     )
-    setMessages(updatedMessages)
+    onMessagesChange(updatedMessages)
     void handleSend(formattedText, { mode: 'plan', baseMessages: updatedMessages })
   }
 
@@ -588,7 +642,7 @@ export function AiDrawer({
         ? { ...m, proposedPlan: { ...m.proposedPlan, status: 'approved' as const } }
         : m,
     )
-    setMessages(updatedMessages)
+    onMessagesChange(updatedMessages)
     setMode('execute')
     const execPrompt = [
       `Approvo il piano "${plan.title}". Eseguilo ora sullo spartito passo dopo passo:`,
@@ -696,6 +750,20 @@ export function AiDrawer({
           </div>
 
           <div className="ai-header-actions">
+            {messages.length > 0 && !sending && (
+              <button
+                type="button"
+                className="ai-icon-btn"
+                onClick={() => {
+                  onMessagesChange([])
+                  setError(null)
+                }}
+                title="Svuota conversazione di questo spartito"
+                aria-label="Svuota conversazione"
+              >
+                <TrashMiniIcon />
+              </button>
+            )}
             {canUndoAi && (
               <button
                 type="button"
@@ -1040,10 +1108,11 @@ export function AiDrawer({
               </span>
               <span className="ai-thinking-label">
                 {liveStep > 1
-                  ? `Passaggio ${liveStep}/8…`
+                  ? `Passaggio ${liveStep}/8`
                   : reasoningLevels.length > 0 && effectiveReasoningEffort
                     ? `Ragionamento ${EFFORT_LABELS[effectiveReasoningEffort]?.toLowerCase() || effectiveReasoningEffort}`
                     : 'Elaborazione'}
+                {elapsedSec > 0 ? ` · ${elapsedSec}s` : '…'}
               </span>
               <button
                 type="button"

@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import {
   READ_ONLY_TOOL_NAMES,
+  buildCompactScoreContext,
   executeScoreTool,
   getToolDefinitionsForMode,
   sanitizePlanQuestionBatch,
@@ -188,7 +189,7 @@ export const FALLBACK_MODELS: Record<AiProvider, AiModelInfo[]> = {
   'chatgpt-codex': ['gpt-5-codex', 'gpt-5', 'gpt-4.1', 'gpt-4o', 'o4-mini'].map((id) => ({
     id,
     label: id,
-    defaultReasoningEffort: 'medium',
+    defaultReasoningEffort: 'low',
     reasoningEfforts: DEFAULT_REASONING_LEVELS,
   })),
   'openai-api': [
@@ -202,7 +203,7 @@ export const FALLBACK_MODELS: Record<AiProvider, AiModelInfo[]> = {
   ].map((id) => ({
     id,
     label: id,
-    defaultReasoningEffort: 'medium',
+    defaultReasoningEffort: 'low',
     reasoningEfforts: id.startsWith('o') ? DEFAULT_REASONING_LEVELS : [],
   })),
 }
@@ -332,7 +333,7 @@ async function sendAiStep(
     reasoningEffort?: string
     mode: AiMode
     messages: WireMessage[]
-    scoreContext: ScoreContextSnapshot
+    scoreContext?: Record<string, unknown>
     tools: AiToolDefinition[]
   },
   signal?: AbortSignal,
@@ -408,6 +409,8 @@ export async function runAiAgentTurn(params: {
   const workingMessages: WireMessage[] = [...params.history]
   const toolLogs: AiToolExecutionLog[] = []
   let anyMutated = false
+  // Snapshot compact context once at turn start for stable prompt prefix caching across steps
+  const initialCompactContext = buildCompactScoreContext(params.controller.getState())
 
   for (let step = 1; step <= maxSteps; step++) {
     if (params.signal?.aborted) {
@@ -421,6 +424,15 @@ export async function runAiAgentTurn(params: {
 
     params.onToolLogsChange?.([...toolLogs], step)
 
+    // Keep the user turn's score context stable so OpenAI/DeepSeek/Kimi prefix cache hits on steps 2..N;
+    // Codex ephemeral exec runs statelessly per step, so pass current compact context on each step.
+    const stepScoreContext =
+      params.provider === 'chatgpt-codex'
+        ? step === 1
+          ? initialCompactContext
+          : buildCompactScoreContext(params.controller.getState())
+        : initialCompactContext
+
     const response = await sendAiStep(
       {
         provider: params.provider,
@@ -428,7 +440,7 @@ export async function runAiAgentTurn(params: {
         reasoningEffort: params.reasoningEffort,
         mode,
         messages: workingMessages,
-        scoreContext: params.controller.getState(),
+        scoreContext: stepScoreContext,
         tools,
       },
       params.signal,

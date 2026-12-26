@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from 'react'
+import type { AiMessage } from './aiClient'
 import type { ScoreController } from './aiTools'
 import { MusicPalettes } from './MusicPalettes'
 import {
@@ -25,6 +26,7 @@ import {
   ExportIcon,
   FileNewIcon,
   FolderIcon,
+  HomeIcon,
   ImportIcon,
   MinusIcon,
   MixerIcon,
@@ -66,6 +68,12 @@ import {
   saveAutosave,
   serializeScoreJson,
 } from '../music/io/nativeJson'
+import {
+  createScoreId,
+  isMeaningfulScore,
+  saveScoreMessagesToDb,
+  saveScoreToDb,
+} from '../storage/scoreDb'
 import {
   WebMidiManager,
   midiToStaffPitch,
@@ -157,16 +165,42 @@ const INITIAL_SCORE: ScoreSnapshot = migrateScoreSnapshot({
   measures: {},
 })
 
-export function ScoreSheet({ startFresh = false }: { startFresh?: boolean } = {}) {
+export interface ScoreSheetProps {
+  scoreId?: string
+  initialSnapshot?: ScoreSnapshot
+  initialMessages?: AiMessage[]
+  isExistingScore?: boolean
+  startFresh?: boolean
+  onBackHome?: () => void
+  onCreateNewScore?: () => void
+}
+
+export function ScoreSheet({
+  scoreId: providedScoreId,
+  initialSnapshot,
+  initialMessages,
+  isExistingScore = false,
+  startFresh = false,
+  onBackHome,
+  onCreateNewScore,
+}: ScoreSheetProps = {}) {
+  const [scoreId] = useState<string>(() => providedScoreId || createScoreId())
   const [committedScore, setCommittedScore] = useState<ScoreSnapshot>(() =>
-    startFresh ? cloneSnapshot(INITIAL_SCORE) : (loadAutosave() ?? INITIAL_SCORE),
+    initialSnapshot
+      ? migrateScoreSnapshot(cloneSnapshot(initialSnapshot))
+      : providedScoreId || startFresh
+        ? cloneSnapshot(INITIAL_SCORE)
+        : (loadAutosave() ?? cloneSnapshot(INITIAL_SCORE)),
   )
+  const [chatMessages, setChatMessages] = useState<AiMessage[]>(() => initialMessages ?? [])
   const [undoStack, setUndoStack] = useState<ScoreSnapshot[]>([])
   const [redoStack, setRedoStack] = useState<ScoreSnapshot[]>([])
   const [aiDraft, setAiDraft] = useState<ScoreSnapshot | null>(null)
   const [viewingOriginal, setViewingOriginal] = useState(false)
 
+  const persistedRef = useRef<boolean>(isExistingScore)
   const committedRef = useRef<ScoreSnapshot>(committedScore)
+  const chatMessagesRef = useRef<AiMessage[]>(chatMessages)
   const draftRef = useRef<ScoreSnapshot | null>(aiDraft)
   const activeScore = aiDraft && !viewingOriginal ? aiDraft : committedScore
   const activeScoreRef = useRef<ScoreSnapshot>(activeScore)
@@ -175,6 +209,10 @@ export function ScoreSheet({ startFresh = false }: { startFresh?: boolean } = {}
     draftRef.current = aiDraft
     activeScoreRef.current = activeScore
   }, [committedScore, aiDraft, activeScore])
+
+  useEffect(() => {
+    chatMessagesRef.current = chatMessages
+  }, [chatMessages])
 
   // Defer SoundFont2 (6 MB) preload until after first paint so startup stays instant
   useEffect(() => {
@@ -190,25 +228,50 @@ export function ScoreSheet({ startFresh = false }: { startFresh?: boolean } = {}
     return () => window.clearTimeout(timer)
   }, [])
 
-  // Debounced idle autosave to localStorage
-  useEffect(() => {
-    const win = window as Window & {
-      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
-      cancelIdleCallback?: (id: number) => void
-    }
-    let idleId: number | null = null
-    const t = window.setTimeout(() => {
-      if (typeof win.requestIdleCallback === 'function') {
-        idleId = win.requestIdleCallback(() => saveAutosave(committedScore), { timeout: 1200 })
-      } else {
-        saveAutosave(committedScore)
+  const persistScoreSnapshot = useCallback(
+    async (snapshot: ScoreSnapshot, force = false) => {
+      saveAutosave(snapshot)
+      if (!force && !persistedRef.current && !isMeaningfulScore(snapshot) && chatMessagesRef.current.length === 0) {
+        return
       }
-    }, 600)
+      try {
+        await saveScoreToDb(scoreId, snapshot)
+        persistedRef.current = true
+      } catch {
+        // Ignore transient persistence errors
+      }
+    },
+    [scoreId],
+  )
+
+  const handleChatMessagesChange = useCallback(
+    (next: AiMessage[]) => {
+      setChatMessages(next)
+      chatMessagesRef.current = next
+      if (next.length > 0 || persistedRef.current) {
+        persistedRef.current = true
+        void saveScoreMessagesToDb(scoreId, next, committedRef.current).catch(() => {
+          // Ignore transient persistence errors
+        })
+      }
+    },
+    [scoreId],
+  )
+
+  // Debounced autosave to SQLite (+ localStorage fallback)
+  const isInitialMountRef = useRef(true)
+  useEffect(() => {
+    if (isInitialMountRef.current) {
+      isInitialMountRef.current = false
+      return
+    }
+    const t = window.setTimeout(() => {
+      void persistScoreSnapshot(committedScore)
+    }, 550)
     return () => {
       window.clearTimeout(t)
-      if (idleId !== null) win.cancelIdleCallback?.(idleId)
     }
-  }, [committedScore])
+  }, [committedScore, persistScoreSnapshot])
 
   const { title, subtitle, composer, tempo, voices, pageCount } = activeScore
 
@@ -1409,6 +1472,23 @@ export function ScoreSheet({ startFresh = false }: { startFresh?: boolean } = {}
       {/* Top application bar */}
       <header className="studio-topbar">
         <div className="topbar-left">
+          {onBackHome && (
+            <button
+              type="button"
+              className="studio-icon-btn"
+              onClick={() => {
+                stopScorePlayback()
+                void persistScoreSnapshot(committedRef.current).finally(() => {
+                  onBackHome()
+                })
+              }}
+              title="Torna alla Home (spartiti salvati)"
+              aria-label="Torna alla Home"
+            >
+              <HomeIcon size={16} />
+            </button>
+          )}
+
           <button
             type="button"
             className={`studio-icon-btn${sidebarOpen ? ' is-active' : ''}`}
@@ -1438,14 +1518,34 @@ export function ScoreSheet({ startFresh = false }: { startFresh?: boolean } = {}
                   type="button"
                   role="menuitem"
                   onClick={() => {
-                    updateActiveScore(() => cloneSnapshot(INITIAL_SCORE))
-                    setSelectedEvents([])
                     setFileMenuOpen(false)
-                    pushToast('Nuova partitura creata', 'info')
+                    if (onCreateNewScore) {
+                      stopScorePlayback()
+                      void persistScoreSnapshot(committedRef.current).finally(() => {
+                        onCreateNewScore()
+                      })
+                    } else {
+                      updateActiveScore(() => cloneSnapshot(INITIAL_SCORE))
+                      setSelectedEvents([])
+                      pushToast('Nuova partitura creata', 'info')
+                    }
                   }}
                 >
                   <FileNewIcon size={15} />
                   <span>Nuova partitura</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setFileMenuOpen(false)
+                    void persistScoreSnapshot(activeScoreRef.current, true).then(() => {
+                      pushToast('Spartito salvato nella libreria', 'success')
+                    })
+                  }}
+                >
+                  <SaveIcon size={15} />
+                  <span>Salva nella libreria</span>
                 </button>
                 <button
                   type="button"
@@ -1465,11 +1565,11 @@ export function ScoreSheet({ startFresh = false }: { startFresh?: boolean } = {}
                       `${safeSlug}.ms2.json`,
                     )
                     setFileMenuOpen(false)
-                    pushToast(`Salvato ${safeSlug}.ms2.json`, 'success')
+                    pushToast(`Esportato ${safeSlug}.ms2.json`, 'success')
                   }}
                 >
-                  <SaveIcon size={15} />
-                  <span>Salva (.ms2.json)</span>
+                  <ExportIcon size={15} />
+                  <span>Esporta (.ms2.json)</span>
                 </button>
                 <button
                   type="button"
@@ -1644,7 +1744,7 @@ export function ScoreSheet({ startFresh = false }: { startFresh?: boolean } = {}
             aria-pressed={aiOpen}
           >
             <SparklesIcon size={14} />
-            <span>AI</span>
+            <span>{chatMessages.length > 0 ? `AI (${chatMessages.length})` : 'AI'}</span>
           </button>
         </div>
       </header>
@@ -2243,6 +2343,8 @@ export function ScoreSheet({ startFresh = false }: { startFresh?: boolean } = {}
             open={aiOpen}
             onClose={() => setAiOpen(false)}
             scoreController={scoreController}
+            messages={chatMessages}
+            onMessagesChange={handleChatMessagesChange}
             hasDraft={aiDraft !== null}
             viewingOriginal={viewingOriginal}
             onToggleViewingOriginal={() => setViewingOriginal((v) => !v)}

@@ -19,6 +19,9 @@ dist-ssr
 src-tauri/target
 src-tauri/binaries
 
+# Local SQLite dev storage
+.musescore2
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

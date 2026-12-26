@@ -1,11 +1,16 @@
 import { describe, expect, it } from 'vitest'
 import {
+  buildCompactScoreContext,
   executeScoreTool,
   getToolDefinitionsForMode,
   sanitizePlanQuestionBatch,
   sanitizeProposedPlan,
   type ScoreController,
 } from '../../components/aiTools'
+import {
+  isMeaningfulScore,
+  serializeMessagesForStorage,
+} from '../../storage/scoreDb'
 import { exportToMidiBytes, importFromMidiBytes } from '../io/midiFile'
 import { exportToMusicXml } from '../io/musicXml'
 import { deserializeScoreJson, serializeScoreJson } from '../io/nativeJson'
@@ -219,5 +224,76 @@ describe('music/io & extended AI tools', () => {
     })
     expect(plan).not.toBeNull()
     expect(plan!.steps).toHaveLength(3)
+  })
+
+  it('supports single-turn voiceId creation, inline write_measures validation, compact context, and slim message storage', () => {
+    const ctrl = createMockController({
+      title: 'Studio Veloce',
+      subtitle: '',
+      composer: '',
+      tempo: '120',
+      pageCount: 1,
+      voices: [{ id: 'v1', name: 'Soprano', clef: 'treble' }],
+      measures: {},
+    })
+
+    const addRes = executeScoreTool(
+      'add_voice',
+      { voiceId: 'bass', name: 'Basso', clef: 'bass' },
+      ctrl,
+    )
+    expect(addRes.ok).toBe(true)
+    expect(addRes.data.voiceId).toBe('bass')
+
+    const writeRes = executeScoreTool(
+      'write_measures',
+      {
+        edits: [
+          {
+            voiceId: 'bass',
+            measureIndex: 0,
+            events: [{ kind: 'note', step: 0, duration: 'whole' }],
+          },
+          {
+            voiceId: 'Soprano',
+            measureIndex: 0,
+            events: [{ kind: 'note', step: 0, duration: 'half' }],
+          },
+        ],
+      },
+      ctrl,
+    )
+    expect(writeRes.ok).toBe(true)
+    expect(writeRes.data.valid).toBe(false)
+    expect(Array.isArray(writeRes.data.issues)).toBe(true)
+
+    const compact = buildCompactScoreContext(ctrl.getState())
+    expect(compact.title).toBe('Studio Veloce')
+    expect(compact.measures).toBeDefined()
+    expect(isMeaningfulScore(ctrl.getState())).toBe(true)
+
+    const slim = serializeMessagesForStorage([
+      {
+        id: 'm1',
+        role: 'user',
+        content: 'Analizza',
+        createdAt: 1000,
+        attachments: [
+          {
+            id: 'a1',
+            kind: 'video',
+            name: 'clip.mp4',
+            size: 500000,
+            mimeType: 'video/mp4',
+            dataUrl: 'data:video/mp4;base64,AAA',
+            frames: [{ timestampSec: 0, timestampLabel: '0:00', dataUrl: 'data:image/jpeg;base64,BBB' }],
+            previewUrl: 'data:image/jpeg;base64,SMALL',
+          },
+        ],
+      },
+    ])
+    expect(slim[0].attachments?.[0].frames).toBeUndefined()
+    expect(slim[0].attachments?.[0].dataUrl).toBeUndefined()
+    expect(slim[0].attachments?.[0].previewUrl).toBe('data:image/jpeg;base64,SMALL')
   })
 })

@@ -131,6 +131,119 @@ export function cloneScoreSnapshot(snapshot: ScoreSnapshot): ScoreSnapshot {
   return migrateScoreSnapshot(structuredClone(snapshot))
 }
 
+function resolveVoiceId(voices: ScoreSnapshot['voices'], rawId: string): string | null {
+  const trimmed = rawId.trim()
+  if (!trimmed) return null
+  const exact = voices.find((v) => v.id === trimmed)
+  if (exact) return exact.id
+  const lower = trimmed.toLowerCase()
+  const byName = voices.find((v) => v.name.trim().toLowerCase() === lower)
+  return byName ? byName.id : null
+}
+
+function compactEventForAi(ev: ScoreEvent): Record<string, unknown> {
+  if (ev.kind === 'rest') {
+    const out: Record<string, unknown> = { kind: 'rest', duration: ev.duration }
+    if (ev.dots) out.dots = ev.dots
+    if (ev.tuplet) out.tuplet = { actual: ev.tuplet.actual, normal: ev.tuplet.normal }
+    if (ev.fermata) out.fermata = true
+    return out
+  }
+  const notes = getEventNotes(ev)
+  const out: Record<string, unknown> = { kind: 'note', duration: ev.duration }
+  if (notes.length > 1) {
+    out.notes = notes.map((n) => {
+      const item: Record<string, unknown> = { step: n.step }
+      if (n.accidental) item.accidental = n.accidental
+      if (n.tieStart) item.tieStart = true
+      if (n.tieStop) item.tieStop = true
+      return item
+    })
+  } else {
+    const n = notes[0]
+    out.step = n?.step ?? ev.step
+    if (n?.accidental) out.accidental = n.accidental
+    if (n?.tieStart) out.tieStart = true
+    if (n?.tieStop) out.tieStop = true
+  }
+  if (ev.dots) out.dots = ev.dots
+  if (ev.tuplet) out.tuplet = { actual: ev.tuplet.actual, normal: ev.tuplet.normal }
+  if (ev.articulations?.length) out.articulations = ev.articulations
+  if (ev.ornaments?.length) out.ornaments = ev.ornaments
+  if (ev.lyrics?.[1]?.text) out.lyric = ev.lyrics[1].text
+  return out
+}
+
+/**
+ * Produces a token-efficient snapshot for the AI agent, stripping random IDs,
+ * default flags, and empty containers. Large scores (>24 filled buckets) omit
+ * raw event arrays so the agent reads specific ranges via `get_measures`.
+ */
+export function buildCompactScoreContext(snapshot: ScoreSnapshot): Record<string, unknown> {
+  const totalMeasures = computeTotalMeasures(snapshot.pageCount, snapshot.voices.length)
+  const voices = snapshot.voices.map((v) => {
+    const item: Record<string, unknown> = {
+      id: v.id,
+      name: v.name,
+      clef: v.clef,
+    }
+    if (v.instrumentProgram) item.instrumentProgram = v.instrumentProgram
+    if (v.transposeSemitones) item.transposeSemitones = v.transposeSemitones
+    if (v.groupId) item.groupId = v.groupId
+    return item
+  })
+
+  const nonEmptyEntries = Object.entries(snapshot.measures).filter(
+    ([, list]) => Array.isArray(list) && list.length > 0,
+  )
+
+  const ctx: Record<string, unknown> = {
+    title: snapshot.title,
+    ...(snapshot.subtitle ? { subtitle: snapshot.subtitle } : {}),
+    ...(snapshot.composer ? { composer: snapshot.composer } : {}),
+    tempo: Number(snapshot.tempo) || 120,
+    keySignature: snapshot.keySignature ?? 0,
+    timeSignature: snapshot.timeSignature ?? { numerator: 4, denominator: 4 },
+    pageCount: snapshot.pageCount,
+    totalMeasures,
+    voices,
+  }
+
+  if (snapshot.measureMeta && Object.keys(snapshot.measureMeta).length > 0) {
+    ctx.measureMeta = snapshot.measureMeta
+  }
+  if (snapshot.staffMeasureMeta && Object.keys(snapshot.staffMeasureMeta).length > 0) {
+    ctx.staffMeasureMeta = snapshot.staffMeasureMeta
+  }
+  if (
+    snapshot.spanners &&
+    (snapshot.spanners.hairpins.length > 0 ||
+      snapshot.spanners.ottavas.length > 0 ||
+      snapshot.spanners.pedals.length > 0 ||
+      snapshot.spanners.slurs.length > 0)
+  ) {
+    ctx.spanners = snapshot.spanners
+  }
+
+  if (nonEmptyEntries.length === 0) {
+    ctx.measures = {}
+  } else if (nonEmptyEntries.length <= 24) {
+    const compactMeasures: Record<string, Record<string, unknown>[]> = {}
+    for (const [k, list] of nonEmptyEntries) {
+      compactMeasures[k] = list.map(compactEventForAi)
+    }
+    ctx.measures = compactMeasures
+  } else {
+    const summary: Record<string, { events: number; beats: number }> = {}
+    for (const [k, list] of nonEmptyEntries) {
+      summary[k] = { events: list.length, beats: computeMeasureBeats(list) }
+    }
+    ctx.nonEmptyMeasuresSummary = summary
+  }
+
+  return ctx
+}
+
 export function sanitizeScoreEvent(raw: unknown): ScoreEvent | null {
   if (!raw || typeof raw !== 'object') return null
   const obj = raw as Record<string, unknown>
@@ -615,11 +728,13 @@ export const AI_TOOL_DEFINITIONS: AiToolDefinition[] = [
   },
   {
     name: 'add_voice',
-    description: 'Aggiunge una nuova voce con nome, chiave, strumento GM (0-127), trasposizione opzionale e grand staff.',
+    description:
+      'Aggiunge una nuova voce. Passa un voiceId esplicito (es. "soprano", "bass") per scriverci sopra subito nello stesso turno.',
     parameters: {
       type: 'object',
       required: ['name', 'clef'],
       properties: {
+        voiceId: { type: 'string' },
         name: { type: 'string' },
         clef: { type: 'string', enum: CLEF_ORDER },
         instrumentProgram: { type: 'integer', minimum: 0, maximum: 127 },
@@ -977,15 +1092,20 @@ export function executeScoreTool(
       const state = controller.getState()
       const fromMeasure = Math.max(0, Math.floor(Number(args.fromMeasure ?? 0)))
       const toMeasure = Math.max(fromMeasure, Math.floor(Number(args.toMeasure ?? fromMeasure)))
-      const requestedVoiceId =
+      const requestedVoiceRaw =
         typeof args.voiceId === 'string' && args.voiceId.trim() ? args.voiceId.trim() : null
+      const requestedVoiceId = requestedVoiceRaw
+        ? resolveVoiceId(state.voices, requestedVoiceRaw)
+        : null
       const layer = ([1, 2, 3, 4].includes(Number(args.layer)) ? Number(args.layer) : 1) as LayerIndex
-      const targetVoices = requestedVoiceId
-        ? state.voices.filter((v) => v.id === requestedVoiceId)
+      const targetVoices = requestedVoiceRaw
+        ? requestedVoiceId
+          ? state.voices.filter((v) => v.id === requestedVoiceId)
+          : []
         : state.voices
 
-      if (requestedVoiceId && targetVoices.length === 0) {
-        return { ok: false, mutated: false, data: { error: `Voce "${requestedVoiceId}" non trovata.` } }
+      if (requestedVoiceRaw && targetVoices.length === 0) {
+        return { ok: false, mutated: false, data: { error: `Voce "${requestedVoiceRaw}" non trovata.` } }
       }
 
       const result = []
@@ -1107,11 +1227,12 @@ export function executeScoreTool(
     }
 
     case 'set_staff_expression': {
-      const voiceId = typeof args.voiceId === 'string' ? args.voiceId.trim() : ''
+      const rawVoiceId = typeof args.voiceId === 'string' ? args.voiceId.trim() : ''
       const mIdx = Math.max(0, Math.floor(Number(args.measureIndex ?? 0)))
       const state = controller.getState()
-      if (!state.voices.some((v) => v.id === voiceId)) {
-        return { ok: false, mutated: false, data: { error: `Voce "${voiceId}" non trovata.` } }
+      const voiceId = resolveVoiceId(state.voices, rawVoiceId)
+      if (!voiceId) {
+        return { ok: false, mutated: false, data: { error: `Voce "${rawVoiceId}" non trovata.` } }
       }
       controller.mutateDraft((prev) => {
         const smm = { ...(prev.staffMeasureMeta ?? {}) }
@@ -1139,7 +1260,9 @@ export function executeScoreTool(
     }
 
     case 'add_spanner': {
-      const voiceId = typeof args.voiceId === 'string' ? args.voiceId.trim() : ''
+      const state = controller.getState()
+      const rawVoiceId = typeof args.voiceId === 'string' ? args.voiceId.trim() : ''
+      const voiceId = resolveVoiceId(state.voices, rawVoiceId) ?? rawVoiceId
       const kind = String(args.kind || '')
       const startMeasure = Math.max(0, Math.floor(Number(args.startMeasure ?? 0)))
       const endMeasure = Math.max(startMeasure, Math.floor(Number(args.endMeasure ?? startMeasure)))
@@ -1181,7 +1304,15 @@ export function executeScoreTool(
       if (!voiceName || !clef) {
         return { ok: false, mutated: false, data: { error: 'name e clef validi sono obbligatori.' } }
       }
-      const newId = `voice-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+      const existingState = controller.getState()
+      const requestedId =
+        typeof args.voiceId === 'string'
+          ? args.voiceId.trim().replace(/[^a-zA-Z0-9_-]/g, '')
+          : ''
+      const newId =
+        requestedId && !existingState.voices.some((v) => v.id === requestedId)
+          ? requestedId
+          : `voice-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
       const next = controller.mutateDraft((prev) => ({
         ...prev,
         voices: [
@@ -1261,7 +1392,6 @@ export function executeScoreTool(
       }
       const autoExpandPages = args.autoExpandPages !== false
       const state = controller.getState()
-      const validVoiceIds = new Set(state.voices.map((v) => v.id))
 
       const parsedEdits: Array<{
         voiceId: string
@@ -1273,8 +1403,9 @@ export function executeScoreTool(
 
       for (const item of rawEdits as Array<Record<string, unknown>>) {
         if (!item || typeof item !== 'object') continue
-        const voiceId = typeof item.voiceId === 'string' ? item.voiceId.trim() : ''
-        if (!validVoiceIds.has(voiceId)) continue
+        const rawVoiceId = typeof item.voiceId === 'string' ? item.voiceId.trim() : ''
+        const voiceId = resolveVoiceId(state.voices, rawVoiceId)
+        if (!voiceId) continue
         const measureIndex = Number(item.measureIndex)
         if (!Number.isInteger(measureIndex) || measureIndex < 0) continue
         const layer = ([1, 2, 3, 4].includes(Number(item.layer)) ? Number(item.layer) : 1) as LayerIndex
@@ -1289,6 +1420,7 @@ export function executeScoreTool(
         return { ok: false, mutated: false, data: { error: 'Nessuna modifica valida.' } }
       }
 
+      const minMeasureWritten = parsedEdits.reduce((min, e) => Math.min(min, e.measureIndex), Infinity)
       const maxMeasureWritten = parsedEdits.reduce((max, e) => Math.max(max, e.measureIndex), 0)
       const next = controller.mutateDraft((prev) => {
         const nextMeasures = { ...prev.measures }
@@ -1322,10 +1454,22 @@ export function executeScoreTool(
         return { voiceId: edit.voiceId, measureIndex: edit.measureIndex, layer: edit.layer, totalBeats, expectedBeats, status }
       })
 
+      const validation = validateScoreMeasures(
+        next,
+        Number.isFinite(minMeasureWritten) ? minMeasureWritten : 0,
+        maxMeasureWritten,
+      )
+
       return {
         ok: true,
         mutated: true,
-        data: { appliedCount: parsedEdits.length, pageCount: next.pageCount, written: writtenSummary },
+        data: {
+          appliedCount: parsedEdits.length,
+          pageCount: next.pageCount,
+          valid: validation.valid,
+          ...(validation.issues.length > 0 ? { issues: validation.issues } : {}),
+          written: writtenSummary,
+        },
       }
     }
 

@@ -21,9 +21,8 @@ const NOTE_KINDS: NoteKind[] = ['quarter', 'eighth', 'beamed', 'doubleBeamed', '
 const COLORS_LIGHT = ['#4f46e5', '#6366f1', '#7c3aed', '#8b5cf6', '#a78bfa']
 const COLORS_DARK = ['#818cf8', '#a5b4fc', '#a78bfa', '#c4b5fd', '#6366f1']
 
-function createNote(width: number, height: number, scatterY = false): FloatingNote {
+function createNote(width: number, height: number, isDark: boolean, scatterY = false): FloatingNote {
   const depth = 0.4 + Math.random() * 0.8
-  const isDark = window.matchMedia('(prefers-color-scheme: dark)').matches
   const palette = isDark ? COLORS_DARK : COLORS_LIGHT
 
   return {
@@ -156,6 +155,7 @@ export function MusicNotesBackground() {
     const ctx = canvas.getContext('2d')
     if (!ctx) return
 
+    const isDark = true
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
     let width = window.innerWidth
     let height = window.innerHeight
@@ -164,6 +164,21 @@ export function MusicNotesBackground() {
     let animationId = 0
     let lastTime = performance.now()
     let elapsed = 0
+    let cachedGlow: CanvasGradient | null = null
+
+    const rebuildGlow = () => {
+      const glow = ctx.createRadialGradient(
+        width * 0.5,
+        height * 0.5,
+        0,
+        width * 0.5,
+        height * 0.5,
+        Math.max(width, height) * 0.55,
+      )
+      glow.addColorStop(0, isDark ? 'rgba(99, 102, 241, 0.12)' : 'rgba(124, 58, 237, 0.07)')
+      glow.addColorStop(1, 'rgba(0, 0, 0, 0)')
+      cachedGlow = glow
+    }
 
     const resize = () => {
       width = window.innerWidth
@@ -174,22 +189,23 @@ export function MusicNotesBackground() {
       canvas.style.width = `${width}px`
       canvas.style.height = `${height}px`
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+      rebuildGlow()
 
       const targetCount = Math.max(18, Math.min(42, Math.floor((width * height) / 36000)))
       if (notes.length < targetCount) {
         for (let i = notes.length; i < targetCount; i++) {
-          notes.push(createNote(width, height, true))
+          notes.push(createNote(width, height, isDark, true))
         }
       } else if (notes.length > targetCount) {
         notes = notes.slice(0, targetCount)
       }
     }
 
-    const drawStaffLines = (isDark: boolean) => {
+    const drawStaffLines = (dark: boolean) => {
       const centerY = height * 0.5
       const gap = 16
       ctx.save()
-      ctx.strokeStyle = isDark ? 'rgba(129, 140, 248, 0.08)' : 'rgba(79, 70, 229, 0.06)'
+      ctx.strokeStyle = dark ? 'rgba(129, 140, 248, 0.08)' : 'rgba(79, 70, 229, 0.06)'
       ctx.lineWidth = 1
       for (let i = -2; i <= 2; i++) {
         ctx.beginPath()
@@ -205,26 +221,20 @@ export function MusicNotesBackground() {
     }
 
     const render = (now: number) => {
+      if (document.hidden) {
+        animationId = 0
+        return
+      }
       const dt = Math.min((now - lastTime) / 1000, 0.05)
       lastTime = now
       if (!reducedMotion) elapsed += dt
 
-      const isDark = window.matchMedia('(prefers-color-scheme: dark)').matches
       ctx.clearRect(0, 0, width, height)
 
-      // Soft ambient glow
-      const glow = ctx.createRadialGradient(
-        width * 0.5,
-        height * 0.5,
-        0,
-        width * 0.5,
-        height * 0.5,
-        Math.max(width, height) * 0.55,
-      )
-      glow.addColorStop(0, isDark ? 'rgba(99, 102, 241, 0.12)' : 'rgba(124, 58, 237, 0.07)')
-      glow.addColorStop(1, 'rgba(0, 0, 0, 0)')
-      ctx.fillStyle = glow
-      ctx.fillRect(0, 0, width, height)
+      if (cachedGlow) {
+        ctx.fillStyle = cachedGlow
+        ctx.fillRect(0, 0, width, height)
+      }
 
       drawStaffLines(isDark)
 
@@ -234,7 +244,7 @@ export function MusicNotesBackground() {
           note.y -= note.speedY * dt
           note.rotation += note.rotationSpeed * dt
           if (note.y < -60) {
-            notes[i] = createNote(width, height, false)
+            notes[i] = createNote(width, height, isDark, false)
             continue
           }
         }
@@ -252,13 +262,22 @@ export function MusicNotesBackground() {
       }
     }
 
+    const handleVisibilityChange = () => {
+      if (!document.hidden && !reducedMotion && animationId === 0) {
+        lastTime = performance.now()
+        animationId = requestAnimationFrame(render)
+      }
+    }
+
     resize()
     render(performance.now())
     window.addEventListener('resize', resize)
+    document.addEventListener('visibilitychange', handleVisibilityChange)
 
     return () => {
       cancelAnimationFrame(animationId)
       window.removeEventListener('resize', resize)
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
     }
   }, [])
 

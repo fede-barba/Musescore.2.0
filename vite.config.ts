@@ -40,7 +40,15 @@ const CODEX_MODELS: ModelInfo[] = [
   reasoningEfforts: DEFAULT_REASONING_LEVELS,
 }))
 
+const DEFAULT_API_BASE_URL = 'https://amr-link.open-design.ai/v1'
+
+const PINNED_API_MODELS = [
+  'deepseek-v4.1-flash-1214',
+  'kimi-k3.2-flash-eco',
+] as const
+
 const API_FALLBACK_MODELS: ModelInfo[] = [
+  ...PINNED_API_MODELS,
   'gpt-4.1',
   'gpt-4.1-mini',
   'gpt-4o',
@@ -125,7 +133,7 @@ interface IncomingToolDef {
 }
 
 interface IncomingAttachment {
-  kind: 'image' | 'video' | 'file'
+  kind: 'image' | 'video' | 'pdf' | 'file'
   name: string
   dataUrl?: string
   frames?: Array<{ timestampLabel: string; dataUrl: string }>
@@ -151,6 +159,8 @@ interface ChatRequestBody {
   messages: IncomingMessageItem[]
   scoreContext: unknown
   tools?: IncomingToolDef[]
+  apiKey?: string
+  apiBaseUrl?: string
 }
 
 function sendJson(res: ServerResponse, status: number, data: unknown): void {
@@ -504,7 +514,7 @@ function aiBridgePlugin(env: Record<string, string>): Plugin {
   const apiBaseUrl = (
     env.OPENAI_BASE_URL ||
     process.env.OPENAI_BASE_URL ||
-    'https://api.openai.com/v1'
+    DEFAULT_API_BASE_URL
   ).replace(/\/+$/, '')
 
   return {
@@ -564,18 +574,29 @@ function aiBridgePlugin(env: Record<string, string>): Plugin {
             const query = (req.url || '').split('?')[1] || ''
             const params = new URLSearchParams(query)
             const provider = params.get('provider') === 'openai-api' ? 'openai-api' : 'chatgpt-codex'
+            const headerKey =
+              typeof req.headers['x-openai-api-key'] === 'string'
+                ? req.headers['x-openai-api-key'].trim()
+                : ''
+            const headerBaseUrl =
+              typeof req.headers['x-openai-base-url'] === 'string'
+                ? req.headers['x-openai-base-url'].trim().replace(/\/+$/, '')
+                : ''
+            const effectiveApiKey = headerKey || apiKey
+            const effectiveBaseUrl = headerBaseUrl || apiBaseUrl
 
-            if (provider === 'openai-api' && apiKey) {
+            if (provider === 'openai-api' && effectiveApiKey) {
               try {
-                const resp = await fetch(`${apiBaseUrl}/models`, {
-                  headers: { Authorization: `Bearer ${apiKey}` },
+                const resp = await fetch(`${effectiveBaseUrl}/models`, {
+                  headers: { Authorization: `Bearer ${effectiveApiKey}` },
                 })
                 if (resp.ok) {
                   const data = (await resp.json()) as { data?: Array<{ id?: string }> }
-                  const ids = (data.data || [])
+                  const remoteIds = (data.data || [])
                     .map((m) => m.id || '')
-                    .filter((id) => /^(gpt-|o\d)/i.test(id))
+                    .filter((id) => /^(deepseek|kimi|gpt-|o\d)/i.test(id))
                     .sort()
+                  const ids = Array.from(new Set([...PINNED_API_MODELS, ...remoteIds]))
                   if (ids.length > 0) {
                     const modelInfos: ModelInfo[] = ids.map((id) => ({
                       id,
@@ -655,9 +676,16 @@ function aiBridgePlugin(env: Record<string, string>): Plugin {
             }
 
             // OpenAI API / OpenAI-compatible provider
-            if (!apiKey) {
+            const effectiveApiKey =
+              (typeof body.apiKey === 'string' ? body.apiKey.trim() : '') || apiKey
+            const effectiveBaseUrl = (
+              (typeof body.apiBaseUrl === 'string' ? body.apiBaseUrl.trim() : '') ||
+              apiBaseUrl
+            ).replace(/\/+$/, '')
+
+            if (!effectiveApiKey) {
               sendJson(res, 401, {
-                error: 'OPENAI_API_KEY non configurata in .env.local.',
+                error: 'API Key non configurata. Inseriscila nel pannello AI (o in .env).',
               })
               return
             }
@@ -704,15 +732,21 @@ function aiBridgePlugin(env: Record<string, string>): Plugin {
                     type: 'image_url',
                     image_url: { url: att.dataUrl },
                   })
-                } else if (att.kind === 'video' && att.frames) {
+                } else if ((att.kind === 'video' || att.kind === 'pdf') && att.frames) {
                   contentParts.push({
                     type: 'text',
-                    text: `Video allegato: ${att.name} (${att.frames.length} fotogrammi estratti).`,
+                    text:
+                      att.kind === 'pdf'
+                        ? `PDF allegato: ${att.name} (${att.frames.length} pagine estratte).`
+                        : `Video allegato: ${att.name} (${att.frames.length} fotogrammi estratti).`,
                   })
                   for (const frame of att.frames) {
                     contentParts.push({
                       type: 'text',
-                      text: `Fotogramma a ${frame.timestampLabel}:`,
+                      text:
+                        att.kind === 'pdf'
+                          ? `Pagina ${frame.timestampLabel}:`
+                          : `Fotogramma a ${frame.timestampLabel}:`,
                     })
                     contentParts.push({
                       type: 'image_url',
@@ -747,14 +781,14 @@ function aiBridgePlugin(env: Record<string, string>): Plugin {
                   }))
                 : undefined
 
-            const resp = await fetch(`${apiBaseUrl}/chat/completions`, {
+            const resp = await fetch(`${effectiveBaseUrl}/chat/completions`, {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
-                Authorization: `Bearer ${apiKey}`,
+                Authorization: `Bearer ${effectiveApiKey}`,
               },
               body: JSON.stringify({
-                model: model || 'gpt-4.1-mini',
+                model: model || 'deepseek-v4.1-flash-1214',
                 messages: apiMessages,
                 ...(openAiTools ? { tools: openAiTools, tool_choice: 'auto' } : {}),
                 ...(reasoningEffort &&
@@ -825,13 +859,28 @@ function aiBridgePlugin(env: Record<string, string>): Plugin {
 }
 
 // https://vite.dev/config/
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ command, mode }) => {
   const env = loadEnv(mode, process.cwd(), '')
   return {
+    clearScreen: false,
     plugins: [
       react(),
-      babel({ presets: [reactCompilerPreset()] }),
+      ...(command === 'build' ? [babel({ presets: [reactCompilerPreset()] })] : []),
       aiBridgePlugin(env),
     ],
+    server: {
+      watch: {
+        ignored: ['**/src-tauri/**'],
+      },
+      warmup: {
+        clientFiles: ['./src/main.tsx'],
+      },
+    },
+    optimizeDeps: {
+      entries: ['index.html'],
+    },
+    build: {
+      target: 'es2022',
+    },
   }
 })

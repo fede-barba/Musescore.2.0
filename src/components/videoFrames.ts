@@ -1,12 +1,22 @@
-import * as pdfjsLib from 'pdfjs-dist'
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
-
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl
-
 export interface VideoFrame {
   timestampSec: number
   timestampLabel: string
   dataUrl: string
+}
+
+let pdfJsPromise: Promise<typeof import('pdfjs-dist')> | null = null
+
+async function loadPdfJs(): Promise<typeof import('pdfjs-dist')> {
+  if (!pdfJsPromise) {
+    pdfJsPromise = Promise.all([
+      import('pdfjs-dist'),
+      import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
+    ]).then(([pdfjsLib, workerMod]) => {
+      pdfjsLib.GlobalWorkerOptions.workerSrc = workerMod.default
+      return pdfjsLib
+    })
+  }
+  return pdfJsPromise
 }
 
 function formatTimestamp(sec: number): string {
@@ -103,7 +113,7 @@ export async function extractPdfPages(
   maxPages = 8,
   maxDim = 1400,
 ): Promise<{ totalPages: number; pages: VideoFrame[] }> {
-  const buf = await file.arrayBuffer()
+  const [pdfjsLib, buf] = await Promise.all([loadPdfJs(), file.arrayBuffer()])
   const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buf) })
   const pdf = await loadingTask.promise
   try {

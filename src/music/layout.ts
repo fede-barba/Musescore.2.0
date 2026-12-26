@@ -133,25 +133,40 @@ export function computeCrossStaffMeasureXMap(
   }
 
   const onsetXs: number[] = []
+  const exactX = new Map<number, number>()
   let running = 0
+  const invTotal = 1 / Math.max(0.001, totalWeight)
   for (let i = 0; i < onsets.length; i++) {
-    onsetXs.push(contentLeftX + padLeft + (running / Math.max(0.001, totalWeight)) * usableW)
+    const x = contentLeftX + padLeft + running * invTotal * usableW
+    onsetXs.push(x)
+    exactX.set(onsets[i], x)
     running += weights[i]
   }
 
   const beatToX = (beatOffset: number): number => {
     const target = Math.round(beatOffset * 10000) / 10000
-    const exactIdx = onsets.indexOf(target)
-    if (exactIdx !== -1) return onsetXs[exactIdx]
+    const hit = exactX.get(target)
+    if (hit !== undefined) return hit
 
-    // Interpolate between surrounding onsets
-    for (let i = 0; i < onsets.length - 1; i++) {
-      if (target >= onsets[i] && target <= onsets[i + 1]) {
-        const ratio = (target - onsets[i]) / Math.max(0.0001, onsets[i + 1] - onsets[i])
-        return onsetXs[i] + ratio * (onsetXs[i + 1] - onsetXs[i])
+    if (target <= onsets[0]) return onsetXs[0]
+    const lastIdx = onsets.length - 1
+    if (target >= onsets[lastIdx]) return onsetXs[lastIdx]
+
+    // Binary search for surrounding onsets
+    let lo = 0
+    let hi = lastIdx - 1
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1
+      if (target < onsets[mid]) {
+        hi = mid - 1
+      } else if (target > onsets[mid + 1]) {
+        lo = mid + 1
+      } else {
+        const ratio = (target - onsets[mid]) / Math.max(0.0001, onsets[mid + 1] - onsets[mid])
+        return onsetXs[mid] + ratio * (onsetXs[mid + 1] - onsetXs[mid])
       }
     }
-    return onsetXs[onsetXs.length - 1]
+    return onsetXs[lastIdx]
   }
 
   return { beatToX, onsets }
@@ -176,7 +191,10 @@ export function estimateMeasureMinWidth(
       maxEvents = Math.max(maxEvents, list.length)
       for (const ev of list) {
         if (ev.kind === 'note') {
-          const accCount = getEventNotes(ev).filter((n) => n.accidental !== null).length
+          let accCount = 0
+          for (const n of getEventNotes(ev)) {
+            if (n.accidental !== null) accCount++
+          }
           if (accCount > 0) accidentalBonus += Math.min(2, accCount) * 6
         }
       }
@@ -184,7 +202,10 @@ export function estimateMeasureMinWidth(
   }
 
   const prefix = computeMeasurePrefixWidth(snapshot, measureIndex, isFirstInSystem)
-  const eventSpace = Math.max(105, maxEvents * 24 + Math.min(48, accidentalBonus))
+  const eventSpace = Math.max(
+    105,
+    Math.min(380, maxEvents * 24 + Math.min(48, accidentalBonus)),
+  )
   return prefix + eventSpace
 }
 
@@ -234,4 +255,37 @@ export function getMeasureTimeSig(snapshot: ScoreSnapshot, measureIndex: number)
 
 export function stepToY(step: number, topY: number): number {
   return topY + LINE_GAP * 2 - step * (LINE_GAP / 2)
+}
+
+const MAX_LEFT_MARGIN = 176
+const CHAR_WIDTH_PX = 7.4
+
+export function getShortName(name: string): string {
+  const trimmed = name.trim()
+  if (!trimmed) return ''
+  const match = trimmed.match(/^([A-Za-zÀ-ÿ]+)\s*(\d+)$/)
+  if (match) {
+    return `${match[1][0].toUpperCase()}. ${match[2]}`
+  }
+  if (trimmed.length <= 5) return trimmed
+  return `${trimmed.slice(0, 3)}.`
+}
+
+export function computeLeftMargin(voices: Voice[], isFirstSystem: boolean): number {
+  if (!isFirstSystem) {
+    if (voices.length <= 1) return 4
+    const maxShort = voices.reduce(
+      (max, v) => Math.max(max, (v.shortName || getShortName(v.name)).length),
+      0,
+    )
+    return Math.max(46, Math.min(82, Math.ceil(maxShort * 6.8) + 28))
+  }
+
+  const pad = voices.length > 1 ? 32 : 22
+  const maxLabelChars = voices.reduce(
+    (max, v) => Math.max(max, v.name.trim().length),
+    0,
+  )
+  const idealWidth = Math.ceil(maxLabelChars * CHAR_WIDTH_PX) + pad
+  return Math.max(76, Math.min(MAX_LEFT_MARGIN, idealWidth))
 }

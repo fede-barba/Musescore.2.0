@@ -7,6 +7,7 @@ import {
   getKeySignatureAlterMap,
   getKeySignatureGlyphPositions,
   getMeasureCapacityBeats,
+  insertEventIntoScore,
   resolveMeasureAccidentals,
   respellEnharmonic,
   splitNoteAcrossBarline,
@@ -156,5 +157,94 @@ describe('music/theory', () => {
     expect(measureKey('v1', 3, 2)).toBe('v1:3:L2')
     expect(parseMeasureKey('v1:3')).toEqual({ voiceId: 'v1', measureIndex: 3, layer: 1 })
     expect(parseMeasureKey('v1:3:L2')).toEqual({ voiceId: 'v1', measureIndex: 3, layer: 2 })
+  })
+
+  it('enforces measure capacity on insert, auto-advances, splits ties across barlines, and expands pages', () => {
+    let snap: ScoreSnapshot = migrateScoreSnapshot({
+      title: 'CapTest',
+      subtitle: '',
+      composer: '',
+      tempo: '120',
+      pageCount: 1,
+      timeSignature: { numerator: 4, denominator: 4 },
+      voices: [{ id: 'v1', name: 'Voce 1', clef: 'treble' }],
+      measures: {},
+    })
+
+    // Insert 20 sixteenth notes targeting measure 0 -> first 16 fill measure 0, next 4 advance to measure 1
+    for (let i = 0; i < 20; i++) {
+      const res = insertEventIntoScore(snap, 'v1', 0, 1, {
+        id: `s${i}`,
+        kind: 'note',
+        step: 0,
+        accidental: null,
+        duration: 'sixteenth',
+      })
+      snap = res.snapshot
+      if (i < 16) {
+        expect(res.measureIndex).toBe(0)
+        expect(res.advancedMeasure).toBe(false)
+      } else {
+        expect(res.measureIndex).toBe(1)
+        expect(res.advancedMeasure).toBe(true)
+      }
+    }
+
+    const m0Beats = (snap.measures['v1:0'] ?? []).reduce((s, e) => s + getEventBeats(e), 0)
+    const m1Beats = (snap.measures['v1:1'] ?? []).reduce((s, e) => s + getEventBeats(e), 0)
+    expect(snap.measures['v1:0']).toHaveLength(16)
+    expect(m0Beats).toBeCloseTo(4, 4)
+    expect(snap.measures['v1:1']).toHaveLength(4)
+    expect(m1Beats).toBeCloseTo(1, 4)
+
+    // Fill measure 2 with 3 quarters, then insert a half note -> tied quarter across barline into measure 3
+    for (let i = 0; i < 3; i++) {
+      snap = insertEventIntoScore(snap, 'v1', 2, 1, {
+        id: `q${i}`,
+        kind: 'note',
+        step: -2,
+        accidental: null,
+        duration: 'quarter',
+      }).snapshot
+    }
+    const splitRes = insertEventIntoScore(snap, 'v1', 2, 1, {
+      id: 'split-half',
+      kind: 'note',
+      step: 1,
+      accidental: 'sharp',
+      duration: 'half',
+    })
+    snap = splitRes.snapshot
+    expect(splitRes.splitAcrossBarline).toBe(true)
+    expect(splitRes.measureIndex).toBe(3)
+    const m2Last = snap.measures['v1:2']![snap.measures['v1:2']!.length - 1]
+    const m3First = snap.measures['v1:3']![0]
+    expect(m2Last.kind === 'note' && m2Last.notes?.[0].tieStart).toBe(true)
+    expect(m3First.kind === 'note' && m3First.notes?.[0].tieStop).toBe(true)
+    expect(
+      (snap.measures['v1:2'] ?? []).reduce((s, e) => s + getEventBeats(e), 0),
+    ).toBeCloseTo(4, 4)
+    expect(
+      (snap.measures['v1:3'] ?? []).reduce((s, e) => s + getEventBeats(e), 0),
+    ).toBeCloseTo(1, 4)
+
+    // Inserting past the last measure of page 1 (measure 19 full -> measure 20) automatically adds page 2
+    snap = insertEventIntoScore(snap, 'v1', 19, 1, {
+      id: 'w19',
+      kind: 'note',
+      step: 0,
+      accidental: null,
+      duration: 'whole',
+    }).snapshot
+    expect(snap.pageCount).toBe(1)
+    const overflowPageRes = insertEventIntoScore(snap, 'v1', 19, 1, {
+      id: 'w20',
+      kind: 'note',
+      step: 0,
+      accidental: null,
+      duration: 'quarter',
+    })
+    expect(overflowPageRes.measureIndex).toBe(20)
+    expect(overflowPageRes.snapshot.pageCount).toBe(2)
   })
 })

@@ -28,6 +28,22 @@ export function layoutChordNotes(
   stemUp: boolean,
   halfHeadW: number,
 ): PositionedChordNote[] {
+  // Fast path for single-note events (avoids array copy, sort, Set/Map allocations)
+  if (rawNotes.length === 1) {
+    const n = rawNotes[0]
+    const y = middleY - n.step * (LINE_GAP / 2)
+    const dotStep = n.step % 2 === 0 ? n.step + 1 : n.step
+    return [
+      {
+        note: n,
+        dx: 0,
+        y,
+        accidentalDx: n.accidental ? -(halfHeadW + 9.5) : null,
+        dotY: middleY - dotStep * (LINE_GAP / 2),
+      },
+    ]
+  }
+
   const sorted = [...rawNotes].sort((a, b) => a.step - b.step)
   const displaced = new Set<string>()
 

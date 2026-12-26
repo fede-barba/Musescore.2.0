@@ -19,7 +19,57 @@ import type { VideoFrame } from './videoFrames'
 
 export type { AiMode, PlanQuestionBatch, ProposedPlan }
 
-function isTauriRuntime(): boolean {
+export const DEFAULT_API_BASE_URL = 'https://amr-link.open-design.ai/v1'
+const API_KEY_STORAGE_KEY = 'musescore2:openai_api_key'
+const API_BASE_URL_STORAGE_KEY = 'musescore2:openai_base_url'
+
+export function getStoredApiKey(): string {
+  if (typeof window === 'undefined') return ''
+  try {
+    return (window.localStorage.getItem(API_KEY_STORAGE_KEY) || '').trim()
+  } catch {
+    return ''
+  }
+}
+
+export function setStoredApiKey(key: string): void {
+  if (typeof window === 'undefined') return
+  try {
+    const trimmed = key.trim()
+    if (trimmed) {
+      window.localStorage.setItem(API_KEY_STORAGE_KEY, trimmed)
+    } else {
+      window.localStorage.removeItem(API_KEY_STORAGE_KEY)
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getStoredApiBaseUrl(): string {
+  if (typeof window === 'undefined') return ''
+  try {
+    return (window.localStorage.getItem(API_BASE_URL_STORAGE_KEY) || '').trim()
+  } catch {
+    return ''
+  }
+}
+
+export function setStoredApiBaseUrl(url: string): void {
+  if (typeof window === 'undefined') return
+  try {
+    const trimmed = url.trim().replace(/\/+$/, '')
+    if (trimmed && trimmed !== DEFAULT_API_BASE_URL) {
+      window.localStorage.setItem(API_BASE_URL_STORAGE_KEY, trimmed)
+    } else {
+      window.localStorage.removeItem(API_BASE_URL_STORAGE_KEY)
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 }
 
@@ -141,7 +191,15 @@ export const FALLBACK_MODELS: Record<AiProvider, AiModelInfo[]> = {
     defaultReasoningEffort: 'medium',
     reasoningEfforts: DEFAULT_REASONING_LEVELS,
   })),
-  'openai-api': ['gpt-4.1', 'gpt-4.1-mini', 'gpt-4o', 'gpt-4o-mini', 'o4-mini'].map((id) => ({
+  'openai-api': [
+    'deepseek-v4.1-flash-1214',
+    'kimi-k3.2-flash-eco',
+    'gpt-4.1',
+    'gpt-4.1-mini',
+    'gpt-4o',
+    'gpt-4o-mini',
+    'o4-mini',
+  ].map((id) => ({
     id,
     label: id,
     defaultReasoningEffort: 'medium',
@@ -235,7 +293,16 @@ export async function fetchAiModels(provider: AiProvider): Promise<AiModelInfo[]
     }
   }
   try {
-    const res = await fetch(`/api/ai/models?provider=${encodeURIComponent(provider)}`)
+    const headers: Record<string, string> = {}
+    if (provider === 'openai-api') {
+      const storedKey = getStoredApiKey()
+      const storedBaseUrl = getStoredApiBaseUrl()
+      if (storedKey) headers['x-openai-api-key'] = storedKey
+      if (storedBaseUrl) headers['x-openai-base-url'] = storedBaseUrl
+    }
+    const res = await fetch(`/api/ai/models?provider=${encodeURIComponent(provider)}`, {
+      headers,
+    })
     if (!res.ok) return FALLBACK_MODELS[provider]
     const data = (await res.json()) as {
       models?: string[]
@@ -274,9 +341,17 @@ async function sendAiStep(
     throw new DOMException('Operazione interrotta', 'AbortError')
   }
 
+  const storedKey = payload.provider === 'openai-api' ? getStoredApiKey() : ''
+  const storedBaseUrl = payload.provider === 'openai-api' ? getStoredApiBaseUrl() : ''
+  const wirePayload = {
+    ...payload,
+    ...(storedKey ? { apiKey: storedKey } : {}),
+    ...(storedBaseUrl ? { apiBaseUrl: storedBaseUrl } : {}),
+  }
+
   if (isTauriRuntime()) {
     try {
-      const data = await invoke<RawAiStepResponse>('ai_chat', { payload })
+      const data = await invoke<RawAiStepResponse>('ai_chat', { payload: wirePayload })
       return {
         reply: (data.reply || '').trim(),
         toolCalls: Array.isArray(data.toolCalls) ? data.toolCalls : [],
@@ -295,7 +370,7 @@ async function sendAiStep(
   const res = await fetch('/api/ai/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    body: JSON.stringify(wirePayload),
     signal,
   })
   const data = (await res.json()) as RawAiStepResponse

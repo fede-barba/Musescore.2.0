@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { SMUFL } from '../music/smufl'
 import { KEY_SIGNATURE_LABELS } from '../music/theory'
 import {
@@ -14,6 +14,7 @@ import {
   type OrnamentType,
   type TimeSignature,
 } from '../music/types'
+import { ChevronDownIcon, CloseIcon, SearchIcon } from './StudioIcons'
 
 export interface MusicPalettesProps {
   currentKeySig: KeySignature
@@ -73,253 +74,360 @@ const ORNAMENTS: Array<{ type: OrnamentType; label: string; glyph: string }> = [
   { type: 'arpeggio', label: 'Arpeggio', glyph: SMUFL.wiggleArpeggiatoUp },
 ]
 
+const SECTION_KEYWORDS: Record<string, string> = {
+  'key-time': 'tonalita metro armatura chiave tempo 2/4 3/4 4/4 5/4 3/8 6/8 9/8 12/8 pause completa battuta',
+  clefs: 'chiavi chiave violino basso tenore contralto ottava percussioni cambio battuta',
+  articulations: 'articolazioni abbellimenti staccato staccatissimo accento tenuto marcato corona fermata trillo mordente gruppetto arpeggio acciaccatura appoggiatura',
+  dynamics: 'dinamiche legature linee ppp pp p mp mf f ff fff fp sfz tie slur crescendo diminuendo 8va 8vb ottava pedale',
+  repeats: 'stanghette ripetizioni ritornello inizio fine doppia singola volta segno coda dc ds al fine',
+  text: 'testo sigle accordi espressione cantato liriche lyric chord',
+}
+
+function normalizeQuery(text: string): string {
+  return text
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+}
+
 export function MusicPalettes(props: MusicPalettesProps) {
   const [openSection, setOpenSection] = useState<string>('key-time')
+  const [search, setSearch] = useState('')
 
+  const q = useMemo(() => normalizeQuery(search), [search])
+  const isSearching = q.length > 0
+
+  const sectionMatches = (id: string) => {
+    if (!isSearching) return true
+    return SECTION_KEYWORDS[id]?.includes(q) ?? false
+  }
+
+  const isOpen = (id: string) => (isSearching ? sectionMatches(id) : openSection === id)
   const toggle = (id: string) => setOpenSection((prev) => (prev === id ? '' : id))
 
+  const visibleCount = Object.keys(SECTION_KEYWORDS).filter(sectionMatches).length
+
   return (
-    <div className="music-palettes" aria-label="Tavolozze musicali">
-      {/* Key & Time Signatures */}
-      <div className="palette-accordion">
-        <button type="button" className="palette-header" onClick={() => toggle('key-time')}>
-          <span>Tonalità e Metro</span>
-          <span>{openSection === 'key-time' ? '▾' : '▸'}</span>
-        </button>
-        {openSection === 'key-time' && (
-          <div className="palette-body">
-            <label className="palette-label">
-              Armatura di chiave
-              <select
-                className="palette-select"
-                value={props.currentKeySig}
-                onChange={(e) => props.onSetKeySignature(Number(e.target.value) as KeySignature)}
-              >
-                {KEY_SIG_VALUES.map((ks) => (
-                  <option key={ks} value={ks}>
-                    {KEY_SIGNATURE_LABELS[ks]}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <div className="palette-grid-5">
-              {TIME_SIG_PRESETS.map((p) => {
-                const active =
-                  props.currentTimeSig.numerator === p.ts.numerator &&
-                  props.currentTimeSig.denominator === p.ts.denominator &&
-                  (props.currentTimeSig.symbol ?? '') === (p.ts.symbol ?? '')
-                return (
-                  <button
-                    key={p.label}
-                    type="button"
-                    className={`palette-chip${active ? ' is-active' : ''}`}
-                    onClick={() => props.onSetTimeSignature(p.ts)}
-                    title={`Metro ${p.label}`}
-                  >
-                    {p.label}
-                  </button>
-                )
-              })}
-            </div>
+    <div className="music-palettes-wrap" aria-label="Tavolozze musicali">
+      <div className="palettes-header-bar">
+        <span className="sidebar-title">Tavolozze</span>
+        <div className="palette-search-box">
+          <SearchIcon size={13} className="palette-search-icon" />
+          <input
+            type="text"
+            className="palette-search-input"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Cerca simbolo…"
+            aria-label="Cerca nelle tavolozze musicali"
+          />
+          {search && (
             <button
               type="button"
-              className="palette-action-btn"
-              onClick={props.onAutoFillMeasure}
-              title="Completa la battuta selezionata con pause"
+              className="palette-search-clear"
+              onClick={() => setSearch('')}
+              aria-label="Pulisci ricerca"
             >
-              Completa battuta con pause
+              <CloseIcon size={12} />
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </div>
 
-      {/* Clefs */}
-      <div className="palette-accordion">
-        <button type="button" className="palette-header" onClick={() => toggle('clefs')}>
-          <span>Chiavi (cambio battuta)</span>
-          <span>{openSection === 'clefs' ? '▾' : '▸'}</span>
-        </button>
-        {openSection === 'clefs' && (
-          <div className="palette-body palette-grid-4">
-            {CLEF_ORDER.map((c) => (
-              <button
-                key={c}
-                type="button"
-                className="palette-glyph-btn"
-                onClick={() => props.onSetClefChange(c)}
-                title={CLEF_META[c].label}
-              >
-                {CLEF_META[c].glyph}
-              </button>
-            ))}
+      <div className="music-palettes">
+        {visibleCount === 0 && (
+          <div className="palette-empty-state">
+            Nessun elemento per “{search}”
           </div>
         )}
-      </div>
 
-      {/* Articulations & Ornaments */}
-      <div className="palette-accordion">
-        <button type="button" className="palette-header" onClick={() => toggle('articulations')}>
-          <span>Articolazioni e Abbellimenti</span>
-          <span>{openSection === 'articulations' ? '▾' : '▸'}</span>
-        </button>
-        {openSection === 'articulations' && (
-          <div className="palette-body">
-            <div className="palette-grid-4">
-              {ARTICULATIONS.map((a) => (
+        {/* Key & Time Signatures */}
+        {sectionMatches('key-time') && (
+          <div className={`palette-accordion${isOpen('key-time') ? ' is-open' : ''}`}>
+            <button
+              type="button"
+              className="palette-header"
+              onClick={() => toggle('key-time')}
+              aria-expanded={isOpen('key-time')}
+            >
+              <span>Tonalità e Metro</span>
+              <ChevronDownIcon size={14} className="palette-chevron" />
+            </button>
+            {isOpen('key-time') && (
+              <div className="palette-body">
+                <label className="palette-label">
+                  <span>Armatura di chiave</span>
+                  <div className="palette-select-wrap">
+                    <select
+                      className="palette-select"
+                      value={props.currentKeySig}
+                      onChange={(e) => props.onSetKeySignature(Number(e.target.value) as KeySignature)}
+                    >
+                      {KEY_SIG_VALUES.map((ks) => (
+                        <option key={ks} value={ks}>
+                          {KEY_SIGNATURE_LABELS[ks]}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDownIcon size={13} className="palette-select-chevron" />
+                  </div>
+                </label>
+                <div className="palette-grid-5">
+                  {TIME_SIG_PRESETS.map((p) => {
+                    const active =
+                      props.currentTimeSig.numerator === p.ts.numerator &&
+                      props.currentTimeSig.denominator === p.ts.denominator &&
+                      (props.currentTimeSig.symbol ?? '') === (p.ts.symbol ?? '')
+                    return (
+                      <button
+                        key={p.label}
+                        type="button"
+                        className={`palette-chip${active ? ' is-active' : ''}`}
+                        onClick={() => props.onSetTimeSignature(p.ts)}
+                        title={`Metro ${p.label}`}
+                      >
+                        {p.label}
+                      </button>
+                    )
+                  })}
+                </div>
                 <button
-                  key={a.type}
                   type="button"
-                  className="palette-glyph-btn"
-                  onClick={() => props.onToggleArticulation(a.type)}
-                  title={a.label}
+                  className="palette-action-btn"
+                  onClick={props.onAutoFillMeasure}
+                  title="Completa la battuta selezionata con pause"
                 >
-                  {a.glyph}
+                  Completa battuta con pause
                 </button>
-              ))}
-              {ORNAMENTS.map((o) => (
-                <button
-                  key={o.type}
-                  type="button"
-                  className="palette-glyph-btn"
-                  onClick={() => props.onToggleOrnament(o.type)}
-                  title={o.label}
-                >
-                  {o.glyph}
-                </button>
-              ))}
-            </div>
-            <div className="palette-row">
-              <button type="button" className="palette-chip" onClick={() => props.onAddGraceNote(true)}>
-                Acciaccatura
-              </button>
-              <button type="button" className="palette-chip" onClick={() => props.onAddGraceNote(false)}>
-                Appoggiatura
-              </button>
-            </div>
+              </div>
+            )}
           </div>
         )}
-      </div>
 
-      {/* Dynamics & Lines */}
-      <div className="palette-accordion">
-        <button type="button" className="palette-header" onClick={() => toggle('dynamics')}>
-          <span>Dinamiche, Legature e Linee</span>
-          <span>{openSection === 'dynamics' ? '▾' : '▸'}</span>
-        </button>
-        {openSection === 'dynamics' && (
-          <div className="palette-body">
-            <div className="palette-grid-5">
-              {DYNAMICS_LIST.map((d) => (
-                <button
-                  key={d}
-                  type="button"
-                  className="palette-glyph-btn is-dyn"
-                  onClick={() => props.onAddDynamic(d)}
-                  title={DYNAMIC_META[d].label}
-                >
-                  {DYNAMIC_META[d].glyph}
-                </button>
-              ))}
-            </div>
-            <div className="palette-row">
-              <button type="button" className="palette-chip" onClick={props.onToggleTie} title="Legatura di valore (T)">
-                Tie (T)
-              </button>
-              <button type="button" className="palette-chip" onClick={props.onAddSlur} title="Legatura di fraseggio (S)">
-                Slur (S)
-              </button>
-              <button type="button" className="palette-chip" onClick={() => props.onAddHairpin('crescendo')}>
-                Cresc. &lt;
-              </button>
-              <button type="button" className="palette-chip" onClick={() => props.onAddHairpin('diminuendo')}>
-                Dim. &gt;
-              </button>
-            </div>
-            <div className="palette-row">
-              <button type="button" className="palette-chip" onClick={() => props.onAddOttava('8va')}>
-                8va
-              </button>
-              <button type="button" className="palette-chip" onClick={() => props.onAddOttava('8vb')}>
-                8vb
-              </button>
-              <button type="button" className="palette-chip" onClick={props.onAddPedal}>
-                Ped. *
-              </button>
-            </div>
+        {/* Clefs */}
+        {sectionMatches('clefs') && (
+          <div className={`palette-accordion${isOpen('clefs') ? ' is-open' : ''}`}>
+            <button
+              type="button"
+              className="palette-header"
+              onClick={() => toggle('clefs')}
+              aria-expanded={isOpen('clefs')}
+            >
+              <span>Chiavi (cambio battuta)</span>
+              <ChevronDownIcon size={14} className="palette-chevron" />
+            </button>
+            {isOpen('clefs') && (
+              <div className="palette-body palette-grid-4">
+                {CLEF_ORDER.map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    className={`palette-glyph-btn is-clef${c === 'treble8vb' ? ' is-8vb' : ''}`}
+                    onClick={() => props.onSetClefChange(c)}
+                    title={CLEF_META[c].label}
+                  >
+                    <span>{CLEF_META[c].glyph}</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )}
-      </div>
 
-      {/* Repeats, Barlines & Navigation */}
-      <div className="palette-accordion">
-        <button type="button" className="palette-header" onClick={() => toggle('repeats')}>
-          <span>Stanghette e Ripetizioni</span>
-          <span>{openSection === 'repeats' ? '▾' : '▸'}</span>
-        </button>
-        {openSection === 'repeats' && (
-          <div className="palette-body">
-            <div className="palette-row">
-              <button type="button" className="palette-chip" onClick={() => props.onSetBarline('left', 'repeatStart')}>
-                |: Inizio
-              </button>
-              <button type="button" className="palette-chip" onClick={() => props.onSetBarline('right', 'repeatEnd')}>
-                Fine :|
-              </button>
-              <button type="button" className="palette-chip" onClick={() => props.onSetBarline('right', 'double')}>
-                || Doppia
-              </button>
-              <button type="button" className="palette-chip" onClick={() => props.onSetBarline('right', 'single')}>
-                | Singola
-              </button>
-            </div>
-            <div className="palette-row">
-              <button type="button" className="palette-chip" onClick={() => props.onToggleVolta(1)}>
-                1ª volta
-              </button>
-              <button type="button" className="palette-chip" onClick={() => props.onToggleVolta(2)}>
-                2ª volta
-              </button>
-              <button type="button" className="palette-chip" onClick={() => props.onAddNavigation('segno')}>
-                Segno
-              </button>
-              <button type="button" className="palette-chip" onClick={() => props.onAddNavigation('coda')}>
-                Coda
-              </button>
-            </div>
-            <div className="palette-row">
-              <button type="button" className="palette-chip" onClick={() => props.onAddNavigation('dcAlFine')}>
-                D.C. al Fine
-              </button>
-              <button type="button" className="palette-chip" onClick={() => props.onAddNavigation('dsAlCoda')}>
-                D.S. al Coda
-              </button>
-              <button type="button" className="palette-chip" onClick={() => props.onAddNavigation('fine')}>
-                Fine
-              </button>
-            </div>
+        {/* Articulations & Ornaments */}
+        {sectionMatches('articulations') && (
+          <div className={`palette-accordion${isOpen('articulations') ? ' is-open' : ''}`}>
+            <button
+              type="button"
+              className="palette-header"
+              onClick={() => toggle('articulations')}
+              aria-expanded={isOpen('articulations')}
+            >
+              <span>Articolazioni e Abbellimenti</span>
+              <ChevronDownIcon size={14} className="palette-chevron" />
+            </button>
+            {isOpen('articulations') && (
+              <div className="palette-body">
+                <div className="palette-grid-4">
+                  {ARTICULATIONS.map((a) => (
+                    <button
+                      key={a.type}
+                      type="button"
+                      className="palette-glyph-btn is-artic"
+                      onClick={() => props.onToggleArticulation(a.type)}
+                      title={a.label}
+                    >
+                      <span>{a.glyph}</span>
+                    </button>
+                  ))}
+                  {ORNAMENTS.map((o) => (
+                    <button
+                      key={o.type}
+                      type="button"
+                      className="palette-glyph-btn is-orn"
+                      onClick={() => props.onToggleOrnament(o.type)}
+                      title={o.label}
+                    >
+                      <span>{o.glyph}</span>
+                    </button>
+                  ))}
+                </div>
+                <div className="palette-row">
+                  <button type="button" className="palette-chip" onClick={() => props.onAddGraceNote(true)}>
+                    Acciaccatura
+                  </button>
+                  <button type="button" className="palette-chip" onClick={() => props.onAddGraceNote(false)}>
+                    Appoggiatura
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
-      </div>
 
-      {/* Text: Lyrics, Chord Symbols, Expression */}
-      <div className="palette-accordion">
-        <button type="button" className="palette-header" onClick={() => toggle('text')}>
-          <span>Testo, Sigle e Espressione</span>
-          <span>{openSection === 'text' ? '▾' : '▸'}</span>
-        </button>
-        {openSection === 'text' && (
-          <div className="palette-body">
-            <div className="palette-row">
-              <button type="button" className="palette-chip" onClick={props.onPromptLyric}>
-                Testo (L)
-              </button>
-              <button type="button" className="palette-chip" onClick={props.onPromptChordSymbol}>
-                Accordo (Ctrl+K)
-              </button>
-              <button type="button" className="palette-chip" onClick={props.onPromptExpression}>
-                Espressione
-              </button>
-            </div>
+        {/* Dynamics & Lines */}
+        {sectionMatches('dynamics') && (
+          <div className={`palette-accordion${isOpen('dynamics') ? ' is-open' : ''}`}>
+            <button
+              type="button"
+              className="palette-header"
+              onClick={() => toggle('dynamics')}
+              aria-expanded={isOpen('dynamics')}
+            >
+              <span>Dinamiche, Legature e Linee</span>
+              <ChevronDownIcon size={14} className="palette-chevron" />
+            </button>
+            {isOpen('dynamics') && (
+              <div className="palette-body">
+                <div className="palette-grid-5">
+                  {DYNAMICS_LIST.map((d) => (
+                    <button
+                      key={d}
+                      type="button"
+                      className="palette-glyph-btn is-dyn"
+                      onClick={() => props.onAddDynamic(d)}
+                      title={DYNAMIC_META[d].label}
+                    >
+                      <span>{DYNAMIC_META[d].glyph}</span>
+                    </button>
+                  ))}
+                </div>
+                <div className="palette-grid-2">
+                  <button type="button" className="palette-chip" onClick={props.onToggleTie} title="Legatura di valore (T)">
+                    Tie (T)
+                  </button>
+                  <button type="button" className="palette-chip" onClick={props.onAddSlur} title="Legatura di fraseggio (S)">
+                    Slur (S)
+                  </button>
+                  <button type="button" className="palette-chip" onClick={() => props.onAddHairpin('crescendo')}>
+                    Cresc. &lt;
+                  </button>
+                  <button type="button" className="palette-chip" onClick={() => props.onAddHairpin('diminuendo')}>
+                    Dim. &gt;
+                  </button>
+                </div>
+                <div className="palette-row">
+                  <button type="button" className="palette-chip" onClick={() => props.onAddOttava('8va')}>
+                    8va
+                  </button>
+                  <button type="button" className="palette-chip" onClick={() => props.onAddOttava('8vb')}>
+                    8vb
+                  </button>
+                  <button type="button" className="palette-chip" onClick={props.onAddPedal}>
+                    Ped. *
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Repeats, Barlines & Navigation */}
+        {sectionMatches('repeats') && (
+          <div className={`palette-accordion${isOpen('repeats') ? ' is-open' : ''}`}>
+            <button
+              type="button"
+              className="palette-header"
+              onClick={() => toggle('repeats')}
+              aria-expanded={isOpen('repeats')}
+            >
+              <span>Stanghette e Ripetizioni</span>
+              <ChevronDownIcon size={14} className="palette-chevron" />
+            </button>
+            {isOpen('repeats') && (
+              <div className="palette-body">
+                <div className="palette-row">
+                  <button type="button" className="palette-chip" onClick={() => props.onSetBarline('left', 'repeatStart')}>
+                    |: Inizio
+                  </button>
+                  <button type="button" className="palette-chip" onClick={() => props.onSetBarline('right', 'repeatEnd')}>
+                    Fine :|
+                  </button>
+                  <button type="button" className="palette-chip" onClick={() => props.onSetBarline('right', 'double')}>
+                    || Doppia
+                  </button>
+                  <button type="button" className="palette-chip" onClick={() => props.onSetBarline('right', 'single')}>
+                    | Singola
+                  </button>
+                </div>
+                <div className="palette-row">
+                  <button type="button" className="palette-chip" onClick={() => props.onToggleVolta(1)}>
+                    1ª volta
+                  </button>
+                  <button type="button" className="palette-chip" onClick={() => props.onToggleVolta(2)}>
+                    2ª volta
+                  </button>
+                  <button type="button" className="palette-chip" onClick={() => props.onAddNavigation('segno')}>
+                    Segno
+                  </button>
+                  <button type="button" className="palette-chip" onClick={() => props.onAddNavigation('coda')}>
+                    Coda
+                  </button>
+                </div>
+                <div className="palette-row">
+                  <button type="button" className="palette-chip" onClick={() => props.onAddNavigation('dcAlFine')}>
+                    D.C. al Fine
+                  </button>
+                  <button type="button" className="palette-chip" onClick={() => props.onAddNavigation('dsAlCoda')}>
+                    D.S. al Coda
+                  </button>
+                  <button type="button" className="palette-chip" onClick={() => props.onAddNavigation('fine')}>
+                    Fine
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Text: Lyrics, Chord Symbols, Expression */}
+        {sectionMatches('text') && (
+          <div className={`palette-accordion${isOpen('text') ? ' is-open' : ''}`}>
+            <button
+              type="button"
+              className="palette-header"
+              onClick={() => toggle('text')}
+              aria-expanded={isOpen('text')}
+            >
+              <span>Testo, Sigle e Espressione</span>
+              <ChevronDownIcon size={14} className="palette-chevron" />
+            </button>
+            {isOpen('text') && (
+              <div className="palette-body">
+                <div className="palette-row">
+                  <button type="button" className="palette-chip" onClick={props.onPromptLyric}>
+                    Testo (L)
+                  </button>
+                  <button type="button" className="palette-chip" onClick={props.onPromptChordSymbol}>
+                    Accordo (Ctrl+K)
+                  </button>
+                  <button type="button" className="palette-chip" onClick={props.onPromptExpression}>
+                    Espressione
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

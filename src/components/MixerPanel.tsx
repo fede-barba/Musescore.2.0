@@ -1,5 +1,15 @@
+import type { CSSProperties } from 'react'
 import { GM_INSTRUMENTS, type Voice } from '../music/types'
 import type { MidiDeviceInfo } from '../music/midiInput'
+import {
+  ChevronDownIcon,
+  CloseIcon,
+  CountInIcon,
+  LoopIcon,
+  MetronomeIcon,
+  MidiIcon,
+  MixerIcon,
+} from './StudioIcons'
 
 export interface MixerPanelProps {
   open: boolean
@@ -39,134 +49,181 @@ export function MixerPanel({
   return (
     <div className="mixer-panel" role="dialog" aria-label="Mixer e Audio">
       <div className="mixer-header">
-        <strong>Mixer Audio &amp; MIDI (SoundFont Offline)</strong>
-        <button type="button" className="studio-icon-btn" onClick={onClose} aria-label="Chiudi mixer">
-          ×
+        <div className="mixer-title-wrap">
+          <span className="mixer-title-icon" aria-hidden="true">
+            <MixerIcon size={15} />
+          </span>
+          <div>
+            <strong className="mixer-title">Mixer Audio &amp; MIDI</strong>
+            <span className="mixer-subtitle">SoundFont Offline</span>
+          </div>
+        </div>
+        <button
+          type="button"
+          className="studio-icon-btn"
+          onClick={onClose}
+          aria-label="Chiudi mixer"
+        >
+          <CloseIcon size={15} />
         </button>
       </div>
 
       <div className="mixer-transport-row">
         <button
           type="button"
-          className={`studio-btn${metronome ? ' is-active' : ''}`}
+          className={`studio-btn is-pill${metronome ? ' is-active' : ''}`}
           onClick={onToggleMetronome}
+          aria-pressed={metronome}
         >
-          Metronomo
+          <MetronomeIcon size={13} />
+          <span>Metronomo</span>
         </button>
         <button
           type="button"
-          className={`studio-btn${countIn ? ' is-active' : ''}`}
+          className={`studio-btn is-pill${countIn ? ' is-active' : ''}`}
           onClick={onToggleCountIn}
+          aria-pressed={countIn}
         >
-          Count-in
+          <CountInIcon size={13} />
+          <span>Count-in</span>
         </button>
         <button
           type="button"
-          className={`studio-btn${loop ? ' is-active' : ''}`}
+          className={`studio-btn is-pill${loop ? ' is-active' : ''}`}
           onClick={onToggleLoop}
+          aria-pressed={loop}
         >
-          Loop
+          <LoopIcon size={13} />
+          <span>Loop</span>
         </button>
         {midiSupported && (
           <button
             type="button"
-            className={`studio-btn${midiConnected ? ' is-active' : ''}`}
+            className={`studio-btn is-pill${midiConnected ? ' is-active' : ''}`}
             onClick={onToggleMidi}
             title="Collega tastiera MIDI per inserimento note/accordi"
+            aria-pressed={midiConnected}
           >
-            {midiConnected
-              ? `MIDI (${midiDevices.length})`
-              : 'Collega MIDI'}
+            <MidiIcon size={13} />
+            <span>{midiConnected ? `MIDI (${midiDevices.length})` : 'MIDI'}</span>
           </button>
         )}
       </div>
 
       <div className="mixer-channels">
-        {voices.map((v) => (
-          <div key={v.id} className="mixer-channel">
-            <div className="mixer-channel-top">
-              <span className="mixer-voice-name">{v.name}</span>
-              <div className="mixer-ms-btns">
-                <button
-                  type="button"
-                  className={`mixer-ms-btn${v.muted ? ' is-muted' : ''}`}
-                  onClick={() => onUpdateVoice(v.id, { muted: !v.muted })}
-                  title="Mute"
+        {voices.map((v, idx) => {
+          const vol = v.volume ?? 0.85
+          const pan = v.pan ?? 0
+          const volPct = `${Math.round(vol * 100)}%`
+          const panPct = `${Math.round(((pan + 1) / 2) * 100)}%`
+
+          return (
+            <div key={v.id} className="mixer-channel">
+              <div className="mixer-channel-top">
+                <span className="mixer-voice-name">
+                  {v.name?.trim() || `Voce ${idx + 1}`}
+                </span>
+                <div className="mixer-ms-btns">
+                  <button
+                    type="button"
+                    className={`mixer-ms-btn${v.muted ? ' is-muted' : ''}`}
+                    onClick={() => onUpdateVoice(v.id, { muted: !v.muted })}
+                    title="Mute"
+                    aria-pressed={Boolean(v.muted)}
+                  >
+                    M
+                  </button>
+                  <button
+                    type="button"
+                    className={`mixer-ms-btn${v.solo ? ' is-solo' : ''}`}
+                    onClick={() => onUpdateVoice(v.id, { solo: !v.solo })}
+                    title="Solo"
+                    aria-pressed={Boolean(v.solo)}
+                  >
+                    S
+                  </button>
+                </div>
+              </div>
+
+              <div className="palette-select-wrap">
+                <select
+                  className="palette-select"
+                  value={v.isPercussion ? 128 : (v.instrumentProgram ?? 0)}
+                  onChange={(e) => {
+                    const prog = Number(e.target.value)
+                    const inst = GM_INSTRUMENTS.find((g) => g.program === prog)
+                    onUpdateVoice(v.id, {
+                      instrumentProgram: prog === 128 ? 0 : prog,
+                      isPercussion: Boolean(inst?.isPercussion),
+                      transposeSemitones: inst?.defaultTranspose ?? 0,
+                      clef: inst?.isPercussion ? 'percussion' : v.clef,
+                    })
+                  }}
+                  aria-label={`Strumento per ${v.name || `Voce ${idx + 1}`}`}
                 >
-                  M
-                </button>
-                <button
-                  type="button"
-                  className={`mixer-ms-btn${v.solo ? ' is-solo' : ''}`}
-                  onClick={() => onUpdateVoice(v.id, { solo: !v.solo })}
-                  title="Solo"
-                >
-                  S
-                </button>
+                  {GM_INSTRUMENTS.map((g) => (
+                    <option key={g.program} value={g.program}>
+                      {g.name}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDownIcon size={13} className="palette-select-chevron" />
+              </div>
+
+              <div className="mixer-sliders">
+                <label className="mixer-slider-field">
+                  <span className="mixer-slider-meta">
+                    <span>Vol</span>
+                    <strong>{Math.round(vol * 100)}%</strong>
+                  </span>
+                  <input
+                    type="range"
+                    className="studio-range"
+                    style={{ '--range-pct': volPct } as CSSProperties}
+                    min={0}
+                    max={1}
+                    step={0.02}
+                    value={vol}
+                    onChange={(e) => onUpdateVoice(v.id, { volume: Number(e.target.value) })}
+                  />
+                </label>
+
+                <label className="mixer-slider-field">
+                  <span className="mixer-slider-meta">
+                    <span>Pan</span>
+                    <strong>{pan === 0 ? 'C' : pan > 0 ? `R${Math.round(pan * 100)}` : `L${Math.round(Math.abs(pan) * 100)}`}</strong>
+                  </span>
+                  <input
+                    type="range"
+                    className="studio-range"
+                    style={{ '--range-pct': panPct } as CSSProperties}
+                    min={-1}
+                    max={1}
+                    step={0.05}
+                    value={pan}
+                    onChange={(e) => onUpdateVoice(v.id, { pan: Number(e.target.value) })}
+                  />
+                </label>
+
+                <label className="mixer-slider-field is-transpose">
+                  <span className="mixer-slider-meta">
+                    <span>Trasp.</span>
+                  </span>
+                  <input
+                    type="number"
+                    min={-24}
+                    max={24}
+                    value={v.transposeSemitones ?? 0}
+                    onChange={(e) =>
+                      onUpdateVoice(v.id, { transposeSemitones: Number(e.target.value) || 0 })
+                    }
+                    className="mixer-transpose-input"
+                  />
+                </label>
               </div>
             </div>
-
-            <select
-              className="palette-select"
-              value={v.isPercussion ? 128 : (v.instrumentProgram ?? 0)}
-              onChange={(e) => {
-                const prog = Number(e.target.value)
-                const inst = GM_INSTRUMENTS.find((g) => g.program === prog)
-                onUpdateVoice(v.id, {
-                  instrumentProgram: prog === 128 ? 0 : prog,
-                  isPercussion: Boolean(inst?.isPercussion),
-                  transposeSemitones: inst?.defaultTranspose ?? 0,
-                  clef: inst?.isPercussion ? 'percussion' : v.clef,
-                })
-              }}
-              aria-label={`Strumento per ${v.name}`}
-            >
-              {GM_INSTRUMENTS.map((g) => (
-                <option key={g.program} value={g.program}>
-                  {g.name}
-                </option>
-              ))}
-            </select>
-
-            <div className="mixer-sliders">
-              <label>
-                Vol {Math.round((v.volume ?? 0.85) * 100)}%
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.02}
-                  value={v.volume ?? 0.85}
-                  onChange={(e) => onUpdateVoice(v.id, { volume: Number(e.target.value) })}
-                />
-              </label>
-              <label>
-                Pan {Math.round((v.pan ?? 0) * 100)}
-                <input
-                  type="range"
-                  min={-1}
-                  max={1}
-                  step={0.05}
-                  value={v.pan ?? 0}
-                  onChange={(e) => onUpdateVoice(v.id, { pan: Number(e.target.value) })}
-                />
-              </label>
-              <label>
-                Trasp. ({v.transposeSemitones ?? 0} st)
-                <input
-                  type="number"
-                  min={-24}
-                  max={24}
-                  value={v.transposeSemitones ?? 0}
-                  onChange={(e) =>
-                    onUpdateVoice(v.id, { transposeSemitones: Number(e.target.value) || 0 })
-                  }
-                  className="mixer-transpose-input"
-                />
-              </label>
-            </div>
-          </div>
-        ))}
+          )
+        })}
       </div>
     </div>
   )

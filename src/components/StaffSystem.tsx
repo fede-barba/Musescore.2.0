@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react'
+import React, { memo, useEffect, useMemo, useRef, useState } from 'react'
 import {
   LINE_GAP,
   STAFF_HEIGHT,
@@ -12,6 +12,7 @@ import {
   computeMeasurePrefixWidth,
   computeSystemMeasureWidths,
   computeVoiceTopYs,
+  getShortName,
   stepToY,
 } from '../music/layout'
 import { SMUFL, numberToTimeSigGlyphs } from '../music/smufl'
@@ -52,7 +53,6 @@ export const SVG_WIDTH = 712
 const TOP_PAD = 36
 const BOTTOM_PAD = 30
 const RIGHT_MARGIN = 4
-const MAX_LEFT_MARGIN = 176
 const CHAR_WIDTH_PX = 7.4
 const MAX_LABEL_LINES = 2
 const BEAM_THICKNESS = 4.5
@@ -71,22 +71,16 @@ export interface PlayheadState {
   beatInMeasure: number
 }
 
+export interface PlayheadBus {
+  subscribe: (listener: (pos: PlayheadState | null) => void) => () => void
+  getCurrent: () => PlayheadState | null
+}
+
 interface GhostNote {
   voiceId: string
   measureIndex: number
   step: number
   x: number
-}
-
-function getShortName(name: string): string {
-  const trimmed = name.trim()
-  if (!trimmed) return ''
-  const match = trimmed.match(/^([A-Za-zÀ-ÿ]+)\s*(\d+)$/)
-  if (match) {
-    return `${match[1][0].toUpperCase()}. ${match[2]}`
-  }
-  if (trimmed.length <= 5) return trimmed
-  return `${trimmed.slice(0, 3)}.`
 }
 
 function wrapVoiceName(name: string, maxCharsPerLine: number): string[] {
@@ -125,25 +119,6 @@ function wrapVoiceName(name: string, maxCharsPerLine: number): string[] {
   const head = splitLines.slice(0, MAX_LABEL_LINES - 1)
   const tail = splitLines.slice(MAX_LABEL_LINES - 1).join('')
   return [...head, tail.slice(0, Math.max(1, maxCharsPerLine - 1)) + '…']
-}
-
-export function computeLeftMargin(voices: Voice[], isFirstSystem: boolean): number {
-  if (!isFirstSystem) {
-    if (voices.length <= 1) return 4
-    const maxShort = voices.reduce(
-      (max, v) => Math.max(max, (v.shortName || getShortName(v.name)).length),
-      0,
-    )
-    return Math.max(46, Math.min(82, Math.ceil(maxShort * 6.8) + 28))
-  }
-
-  const pad = voices.length > 1 ? 32 : 22
-  const maxLabelChars = voices.reduce(
-    (max, v) => Math.max(max, v.name.trim().length),
-    0,
-  )
-  const idealWidth = Math.ceil(maxLabelChars * CHAR_WIDTH_PX) + pad
-  return Math.max(76, Math.min(MAX_LEFT_MARGIN, idealWidth))
 }
 
 function articulationGlyph(art: ArticulationType, above: boolean): string {
@@ -554,7 +529,7 @@ export interface StaffSystemProps {
   activeAccidental: Accidental | null
   selectedEvents: SelectedEventRef[]
   playingMeasureIndex: number | null
-  playhead: PlayheadState | null
+  playheadBus: PlayheadBus
   onSelectEvent: (
     ref: SelectedEventRef,
     voice: Voice,
@@ -569,7 +544,78 @@ export interface StaffSystemProps {
   ) => void
 }
 
-export function StaffSystem({
+const SYSTEM_LAYERS: readonly LayerIndex[] = [1, 2, 3, 4]
+
+function areStaffSystemPropsEqual(
+  prev: StaffSystemProps,
+  next: StaffSystemProps,
+): boolean {
+  if (
+    prev.systemIndex !== next.systemIndex ||
+    prev.isVeryFirst !== next.isVeryFirst ||
+    prev.isVeryLast !== next.isVeryLast ||
+    prev.leftMargin !== next.leftMargin ||
+    prev.noteInputMode !== next.noteInputMode ||
+    prev.playingMeasureIndex !== next.playingMeasureIndex ||
+    prev.selectedEvents !== next.selectedEvents ||
+    prev.playheadBus !== next.playheadBus ||
+    prev.onSelectEvent !== next.onSelectEvent ||
+    prev.onInsertEvent !== next.onInsertEvent ||
+    prev.onTempoChange !== next.onTempoChange
+  ) {
+    return false
+  }
+
+  if (prev.isVeryFirst && prev.tempo !== next.tempo) {
+    return false
+  }
+
+  if (
+    next.noteInputMode &&
+    (prev.activeLayer !== next.activeLayer ||
+      prev.activeDuration !== next.activeDuration ||
+      prev.inputRest !== next.inputRest ||
+      prev.inputDots !== next.inputDots ||
+      prev.inputTuplet !== next.inputTuplet ||
+      prev.activeAccidental !== next.activeAccidental)
+  ) {
+    return false
+  }
+
+  const prevSnap = prev.snapshot
+  const nextSnap = next.snapshot
+  if (prevSnap === nextSnap) return true
+
+  if (
+    prevSnap.voices !== nextSnap.voices ||
+    prevSnap.keySignature !== nextSnap.keySignature ||
+    prevSnap.timeSignature !== nextSnap.timeSignature ||
+    prevSnap.spanners !== nextSnap.spanners ||
+    prevSnap.measureMeta !== nextSnap.measureMeta ||
+    prevSnap.staffMeasureMeta !== nextSnap.staffMeasureMeta
+  ) {
+    return false
+  }
+
+  if (prevSnap.measures !== nextSnap.measures) {
+    const firstM = next.systemIndex * MEASURE_COUNT
+    const lastM = firstM + MEASURE_COUNT - 1
+    for (const v of nextSnap.voices) {
+      for (let m = firstM; m <= lastM; m++) {
+        for (const layer of SYSTEM_LAYERS) {
+          const k = measureKey(v.id, m, layer)
+          if (prevSnap.measures[k] !== nextSnap.measures[k]) {
+            return false
+          }
+        }
+      }
+    }
+  }
+
+  return true
+}
+
+function StaffSystemImpl({
   snapshot,
   systemIndex,
   isVeryFirst,
@@ -586,17 +632,22 @@ export function StaffSystem({
   activeAccidental,
   selectedEvents,
   playingMeasureIndex,
-  playhead,
+  playheadBus,
   onSelectEvent,
   onInsertEvent,
 }: StaffSystemProps) {
   const { voices, measures } = snapshot
   const svgRef = useRef<SVGSVGElement | null>(null)
+  const playheadLineRef = useRef<SVGLineElement | null>(null)
   const [ghost, setGhost] = useState<GhostNote | null>(null)
 
-  const measureIndices = Array.from(
-    { length: MEASURE_COUNT },
-    (_, i) => systemIndex * MEASURE_COUNT + i,
+  const measureIndices = useMemo(
+    () =>
+      Array.from(
+        { length: MEASURE_COUNT },
+        (_, i) => systemIndex * MEASURE_COUNT + i,
+      ),
+    [systemIndex],
   )
   const startX = leftMargin
   const endX = SVG_WIDTH - RIGHT_MARGIN
@@ -604,13 +655,93 @@ export function StaffSystem({
   const contentStart = startX + clefWidth
   const effectiveEnd = isVeryLast ? endX - 6.5 : endX
   const availableW = Math.max(100, effectiveEnd - contentStart)
-  const measureWidths = computeSystemMeasureWidths(snapshot, measureIndices, availableW)
-  const measureStarts: number[] = []
-  let runX = contentStart
-  for (let i = 0; i < MEASURE_COUNT; i++) {
-    measureStarts.push(runX)
-    runX += measureWidths[i]
-  }
+
+  const { measureWidths, measureStarts, measureXMaps, voiceTopYs, braceGroups } = useMemo(() => {
+    const widths = computeSystemMeasureWidths(snapshot, measureIndices, availableW)
+    const starts: number[] = []
+    let runX = contentStart
+    for (let i = 0; i < MEASURE_COUNT; i++) {
+      starts.push(runX)
+      runX += widths[i]
+    }
+    const xMaps = measureIndices.map((globalM, localIdx) => {
+      const prefixW = computeMeasurePrefixWidth(snapshot, globalM, localIdx === 0)
+      const mLeft = starts[localIdx] + prefixW
+      const mW = Math.max(30, widths[localIdx] - prefixW)
+      return {
+        prefixW,
+        mLeft,
+        mW,
+        ...computeCrossStaffMeasureXMap(snapshot, globalM, mLeft, mW),
+      }
+    })
+    const topYs = computeVoiceTopYs(voices, TOP_PAD)
+
+    const braces: Array<{ topY: number; bottomY: number }> = []
+    let gi = 0
+    while (gi < voices.length) {
+      const v = voices[gi]
+      if (v.groupId && v.staffBracket === 'brace') {
+        let endIdx = gi
+        while (
+          endIdx + 1 < voices.length &&
+          voices[endIdx + 1].groupId === v.groupId
+        ) {
+          endIdx++
+        }
+        if (endIdx > gi) {
+          braces.push({
+            topY: topYs[gi],
+            bottomY: topYs[endIdx] + STAFF_HEIGHT,
+          })
+        }
+        gi = endIdx + 1
+      } else {
+        gi++
+      }
+    }
+
+    return {
+      measureWidths: widths,
+      measureStarts: starts,
+      measureXMaps: xMaps,
+      voiceTopYs: topYs,
+      braceGroups: braces,
+    }
+  }, [availableW, contentStart, measureIndices, snapshot, voices])
+
+  const firstStaffTop = voiceTopYs[0] ?? TOP_PAD
+  const lastStaffBottom =
+    (voiceTopYs[voiceTopYs.length - 1] ?? TOP_PAD) + STAFF_HEIGHT
+  const totalHeight = lastStaffBottom + BOTTOM_PAD
+
+  // Imperatively update SVG playhead line at 60fps without triggering React re-renders
+  const measureXMapsRef = useRef(measureXMaps)
+  useEffect(() => {
+    measureXMapsRef.current = measureXMaps
+  }, [measureXMaps])
+
+  useEffect(() => {
+    const firstM = systemIndex * MEASURE_COUNT
+    const lastM = firstM + MEASURE_COUNT - 1
+    const applyPlayhead = (pos: PlayheadState | null) => {
+      const line = playheadLineRef.current
+      if (!line) return
+      if (pos && pos.measureIndex >= firstM && pos.measureIndex <= lastM) {
+        const xMap = measureXMapsRef.current[pos.measureIndex - firstM]
+        if (xMap) {
+          const x = xMap.beatToX(pos.beatInMeasure)
+          line.setAttribute('x1', String(x))
+          line.setAttribute('x2', String(x))
+          line.style.display = ''
+          return
+        }
+      }
+      line.style.display = 'none'
+    }
+    applyPlayhead(playheadBus.getCurrent())
+    return playheadBus.subscribe(applyPlayhead)
+  }, [playheadBus, systemIndex])
 
   const labelGap = voices.length > 1 ? 18 : 11
   const maxCharsPerLine = Math.max(
@@ -618,48 +749,12 @@ export function StaffSystem({
     Math.floor((leftMargin - labelGap - 4) / CHAR_WIDTH_PX),
   )
 
-  const voiceTopYs = computeVoiceTopYs(voices, TOP_PAD)
-  const firstStaffTop = voiceTopYs[0] ?? TOP_PAD
-  const lastStaffBottom =
-    (voiceTopYs[voiceTopYs.length - 1] ?? TOP_PAD) + STAFF_HEIGHT
-  const totalHeight = lastStaffBottom + BOTTOM_PAD
-
   const firstMeasureNumber = systemIndex * MEASURE_COUNT + 1
   const showLabels = isVeryFirst || voices.length > 1
 
   const bx = startX - 8
   const bt = firstStaffTop - 1
   const bb = lastStaffBottom + 1
-
-  // Map selected event IDs per measure key for O(1) lookup
-  const selectedIdsByKey = new Map<string, Set<string>>()
-  for (const sel of selectedEvents) {
-    let set = selectedIdsByKey.get(sel.key)
-    if (!set) {
-      set = new Set()
-      selectedIdsByKey.set(sel.key, set)
-    }
-    set.add(sel.eventId)
-  }
-
-  // Precompute cross-staff rhythmic X-maps for each measure in this system
-  const measureXMaps = measureIndices.map((globalM, localIdx) => {
-    const prefixW = computeMeasurePrefixWidth(snapshot, globalM, localIdx === 0)
-    const mLeft = measureStarts[localIdx] + prefixW
-    const mW = Math.max(30, measureWidths[localIdx] - prefixW)
-    return {
-      prefixW,
-      mLeft,
-      mW,
-      ...computeCrossStaffMeasureXMap(snapshot, globalM, mLeft, mW),
-    }
-  })
-
-  // Record rendered event coordinates for drawing Ties & Slurs
-  const eventCoords = new Map<
-    string,
-    { x: number; topY: number; noteYs: Map<number, number>; event: ScoreEvent }
-  >()
 
   const hitTest = (
     clientX: number,
@@ -732,10 +827,26 @@ export function StaffSystem({
       return
     }
     const hit = hitTest(e.clientX, e.clientY)
-    setGhost(hit ? hit.ghost : null)
+    const nextGhost = hit ? hit.ghost : null
+    setGhost((prev) => {
+      if (!prev && !nextGhost) return prev
+      if (
+        prev &&
+        nextGhost &&
+        prev.voiceId === nextGhost.voiceId &&
+        prev.measureIndex === nextGhost.measureIndex &&
+        prev.step === nextGhost.step &&
+        Math.abs(prev.x - nextGhost.x) < 0.5
+      ) {
+        return prev
+      }
+      return nextGhost
+    })
   }
 
-  const handleSvgPointerLeave = () => setGhost(null)
+  const handleSvgPointerLeave = () => {
+    setGhost((prev) => (prev === null ? prev : null))
+  }
 
   const handleSvgClick = (e: React.MouseEvent<SVGSVGElement>) => {
     if (!noteInputMode) return
@@ -746,42 +857,26 @@ export function StaffSystem({
     onInsertEvent(hit.voice, hit.ghost.measureIndex, hit.ghost.step, e.shiftKey)
   }
 
-  // Detect Grand Staff curly brace groups
-  const braceGroups: Array<{ topY: number; bottomY: number }> = []
-  let gi = 0
-  while (gi < voices.length) {
-    const v = voices[gi]
-    if (v.groupId && v.staffBracket === 'brace') {
-      let endIdx = gi
-      while (
-        endIdx + 1 < voices.length &&
-        voices[endIdx + 1].groupId === v.groupId
-      ) {
-        endIdx++
+  // Memoize all engraved notation elements so moving the ghost cursor in note-input mode
+  // does not recompute beaming/collisions or re-diff existing SVG notes/barlines.
+  const engravedContent = useMemo(() => {
+    const selectedIdsByKey = new Map<string, Set<string>>()
+    for (const sel of selectedEvents) {
+      let set = selectedIdsByKey.get(sel.key)
+      if (!set) {
+        set = new Set()
+        selectedIdsByKey.set(sel.key, set)
       }
-      if (endIdx > gi) {
-        braceGroups.push({
-          topY: voiceTopYs[gi],
-          bottomY: voiceTopYs[endIdx] + STAFF_HEIGHT,
-        })
-      }
-      gi = endIdx + 1
-    } else {
-      gi++
+      set.add(sel.eventId)
     }
-  }
 
-  return (
-    <svg
-      ref={svgRef}
-      className={`staff-system${noteInputMode ? ' is-note-mode' : ''}`}
-      viewBox={`0 0 ${SVG_WIDTH} ${totalHeight}`}
-      role="img"
-      aria-label={`Sistema ${systemIndex + 1}`}
-      onPointerMove={handleSvgPointerMove}
-      onPointerLeave={handleSvgPointerLeave}
-      onClick={handleSvgClick}
-    >
+    const eventCoords = new Map<
+      string,
+      { x: number; topY: number; noteYs: Map<number, number>; event: ScoreEvent }
+    >()
+
+    return (
+      <>
       {/* Tempo marking above measure 1 of first system */}
       {isVeryFirst && (
         <foreignObject
@@ -1382,34 +1477,6 @@ export function StaffSystem({
               )
             })}
 
-            {/* Ghost preview note */}
-            {noteInputMode && ghost && ghost.voiceId === voice.id && (
-              <EventGlyph
-                event={
-                  inputRest
-                    ? {
-                        id: 'ghost',
-                        kind: 'rest',
-                        duration: activeDuration,
-                        dots: inputDots,
-                        tuplet: inputTuplet ?? undefined,
-                      }
-                    : {
-                        id: 'ghost',
-                        kind: 'note',
-                        step: ghost.step,
-                        duration: activeDuration,
-                        accidental: activeAccidental,
-                        dots: inputDots,
-                        tuplet: inputTuplet ?? undefined,
-                      }
-                }
-                x={ghost.x}
-                topY={topY}
-                layer={activeLayer}
-                isGhost
-              />
-            )}
           </g>
         )
       })}
@@ -1567,26 +1634,6 @@ export function StaffSystem({
           />
         )}
 
-      {/* Continuous vertical playhead line */}
-      {playhead &&
-        playhead.measureIndex >= measureIndices[0] &&
-        playhead.measureIndex <= measureIndices[MEASURE_COUNT - 1] && (
-          <line
-            className="playback-playhead"
-            x1={measureXMaps[playhead.measureIndex - measureIndices[0]].beatToX(
-              playhead.beatInMeasure,
-            )}
-            y1={firstStaffTop - 12}
-            x2={measureXMaps[playhead.measureIndex - measureIndices[0]].beatToX(
-              playhead.beatInMeasure,
-            )}
-            y2={lastStaffBottom + 12}
-            stroke="#2563eb"
-            strokeWidth={2}
-            pointerEvents="none"
-          />
-        )}
-
       {/* Measure barlines (single, double, final, repeatStart, repeatEnd, repeatBoth) */}
       {measureIndices.map((globalM, mIdx) => {
         const meta = snapshot.measureMeta?.[globalM]
@@ -1651,6 +1698,100 @@ export function StaffSystem({
           </g>
         )
       })}
+      </>
+    )
+  }, [
+    bb,
+    braceGroups,
+    bt,
+    bx,
+    contentStart,
+    effectiveEnd,
+    endX,
+    firstMeasureNumber,
+    firstStaffTop,
+    isVeryFirst,
+    isVeryLast,
+    labelGap,
+    lastStaffBottom,
+    maxCharsPerLine,
+    measureIndices,
+    measureStarts,
+    measureWidths,
+    measureXMaps,
+    measures,
+    onSelectEvent,
+    onTempoChange,
+    playingMeasureIndex,
+    selectedEvents,
+    showLabels,
+    snapshot,
+    startX,
+    tempo,
+    voiceTopYs,
+    voices,
+  ])
+
+  const ghostVoiceIdx =
+    noteInputMode && ghost ? voices.findIndex((v) => v.id === ghost.voiceId) : -1
+
+  return (
+    <svg
+      ref={svgRef}
+      className={`staff-system${noteInputMode ? ' is-note-mode' : ''}`}
+      viewBox={`0 0 ${SVG_WIDTH} ${totalHeight}`}
+      role="img"
+      aria-label={`Sistema ${systemIndex + 1}`}
+      onPointerMove={handleSvgPointerMove}
+      onPointerLeave={handleSvgPointerLeave}
+      onClick={handleSvgClick}
+    >
+      {engravedContent}
+
+      {/* Ghost preview note rendered outside memoized notation tree */}
+      {ghost && ghostVoiceIdx !== -1 && (
+        <EventGlyph
+          event={
+            inputRest
+              ? {
+                  id: 'ghost',
+                  kind: 'rest',
+                  duration: activeDuration,
+                  dots: inputDots,
+                  tuplet: inputTuplet ?? undefined,
+                }
+              : {
+                  id: 'ghost',
+                  kind: 'note',
+                  step: ghost.step,
+                  duration: activeDuration,
+                  accidental: activeAccidental,
+                  dots: inputDots,
+                  tuplet: inputTuplet ?? undefined,
+                }
+          }
+          x={ghost.x}
+          topY={voiceTopYs[ghostVoiceIdx]}
+          layer={activeLayer}
+          isGhost
+        />
+      )}
+
+      {/* Imperative 60fps vertical playhead line (0 React re-renders during playback) */}
+      <line
+        ref={playheadLineRef}
+        className="playback-playhead"
+        x1={0}
+        y1={firstStaffTop - 12}
+        x2={0}
+        y2={lastStaffBottom + 12}
+        stroke="#2563eb"
+        strokeWidth={2}
+        pointerEvents="none"
+        style={{ display: 'none' }}
+      />
     </svg>
   )
 }
+
+export const StaffSystem = memo(StaffSystemImpl, areStaffSystemPropsEqual)

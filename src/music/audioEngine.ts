@@ -24,6 +24,7 @@ interface ActivePlaybackSession {
   stopables: Array<{ stop: (when?: number) => void }>
   gains: GainNode[]
   timers: number[]
+  intervals: number[]
   rafId: number | null
   startBaseTime: number
   timeline: CompiledTimeline
@@ -57,10 +58,14 @@ export function preloadAudioEngine(): Promise<boolean> {
   return loadBundledSoundFont().then((b) => b !== null)
 }
 
+const GM_FAMILY_BY_PROGRAM = new Map<number, string>(
+  GM_INSTRUMENTS.map((g) => [g.program, g.family]),
+)
+
 function getInstrumentFamily(program: number, isPercussion: boolean): string {
   if (isPercussion) return 'percussion'
-  const found = GM_INSTRUMENTS.find((g) => g.program === program)
-  if (found) return found.family
+  const found = GM_FAMILY_BY_PROGRAM.get(program)
+  if (found) return found
   if (program < 8) return 'piano'
   if (program < 24) return 'organ'
   if (program < 32) return 'guitar'
@@ -308,6 +313,9 @@ export function stopScorePlayback(): boolean {
   for (const timer of session.timers) {
     window.clearTimeout(timer)
   }
+  for (const iv of session.intervals) {
+    window.clearInterval(iv)
+  }
   const now = sharedCtx?.currentTime ?? 0
   for (const g of session.gains) {
     try {
@@ -422,6 +430,7 @@ export function playScoreSnapshot(params: PlayScoreRequest): {
     stopables: [],
     gains: [masterGain],
     timers: [],
+    intervals: [],
     rafId: null,
     startBaseTime: startBase,
     timeline,
@@ -432,40 +441,77 @@ export function playScoreSnapshot(params: PlayScoreRequest): {
   }
   activePlayback = session
 
-  // Schedule notes
-  for (const n of timeline.notes) {
-    const bus = voiceBuses.get(n.voiceId) ?? masterGain
-    scheduleNoteUnified(
-      bank,
-      ctx,
-      bus,
-      {
-        program: n.program,
-        isPercussion: n.isPercussion,
-        midi: n.midi,
-        velocity: n.velocity,
-        startTime: startBase + n.startSec,
-        durationSec: n.durationSec,
-      },
-      session,
-    )
+  // Lookahead scheduler: schedule notes & clicks in 2.0s windows so long scores start
+  // instantaneously without creating thousands of Web Audio nodes upfront.
+  const sortedNotes = [...timeline.notes].sort((a, b) => a.startSec - b.startSec)
+  const sortedClicks = [...timeline.clicks].sort((a, b) => a.startSec - b.startSec)
+  const LOOKAHEAD_SEC = 2.0
+  let noteCursor = 0
+  let clickCursor = 0
+
+  const scheduleWindow = () => {
+    if (activePlayback !== session) return
+    const currentBank = getLoadedSf2Bank() ?? bank
+    const horizonSec = Math.max(0, ctx.currentTime - startBase) + LOOKAHEAD_SEC
+    while (noteCursor < sortedNotes.length && sortedNotes[noteCursor].startSec <= horizonSec) {
+      const n = sortedNotes[noteCursor++]
+      const bus = voiceBuses.get(n.voiceId) ?? masterGain
+      scheduleNoteUnified(
+        currentBank,
+        ctx,
+        bus,
+        {
+          program: n.program,
+          isPercussion: n.isPercussion,
+          midi: n.midi,
+          velocity: n.velocity,
+          startTime: startBase + n.startSec,
+          durationSec: n.durationSec,
+        },
+        session,
+      )
+    }
+    while (clickCursor < sortedClicks.length && sortedClicks[clickCursor].startSec <= horizonSec) {
+      const c = sortedClicks[clickCursor++]
+      scheduleMetronomeClick(ctx, ctx.destination, startBase + c.startSec, c.accent, session)
+    }
+    // Keep stopables/gains bounded during very long playback sessions
+    if (session.stopables.length > 400) {
+      session.stopables.splice(0, session.stopables.length - 250)
+    }
+    if (session.gains.length > 400) {
+      session.gains.splice(1, session.gains.length - 251)
+    }
   }
 
-  // Schedule metronome clicks
-  for (const c of timeline.clicks) {
-    scheduleMetronomeClick(ctx, ctx.destination, startBase + c.startSec, c.accent, session)
+  scheduleWindow()
+  if (
+    (noteCursor < sortedNotes.length || clickCursor < sortedClicks.length) &&
+    typeof window !== 'undefined'
+  ) {
+    const iv = window.setInterval(scheduleWindow, 250)
+    session.intervals.push(iv)
   }
 
-  // Smooth 60fps playhead animation loop synced to AudioContext.currentTime
+  // Smooth 60fps playhead animation loop synced to AudioContext.currentTime with O(1) segment cursor
   let lastReportedMeasure: number | null = null
+  let segCursor = 0
+  const segments = timeline.segments
   const tickPlayhead = () => {
     if (activePlayback !== session) return
     const elapsed = ctx.currentTime - startBase
-    if (elapsed >= 0 && elapsed <= timeline.totalDurationSec) {
-      const seg = timeline.segments.find(
-        (s) => elapsed >= s.startSec && elapsed < s.endSec,
-      )
-      if (seg) {
+    if (elapsed >= 0 && elapsed <= timeline.totalDurationSec && segments.length > 0) {
+      while (segCursor + 1 < segments.length && elapsed >= segments[segCursor].endSec) {
+        segCursor++
+      }
+      if (elapsed < segments[segCursor].startSec) {
+        segCursor = 0
+        while (segCursor + 1 < segments.length && elapsed >= segments[segCursor].endSec) {
+          segCursor++
+        }
+      }
+      const seg = segments[segCursor]
+      if (seg && elapsed >= seg.startSec && elapsed < seg.endSec) {
         const ratio = (elapsed - seg.startSec) / Math.max(0.001, seg.endSec - seg.startSec)
         const beatInMeasure = Math.max(0, Math.min(seg.capacityBeats, ratio * seg.capacityBeats))
         params.onPlayheadChange?.({
@@ -486,6 +532,7 @@ export function playScoreSnapshot(params: PlayScoreRequest): {
 
   const endTimer = window.setTimeout(() => {
     if (activePlayback !== session) return
+    for (const iv of session.intervals) window.clearInterval(iv)
     if (session.loop) {
       playScoreSnapshot({ ...params, countIn: false })
       return

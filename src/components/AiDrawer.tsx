@@ -1,9 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  DEFAULT_API_BASE_URL,
   connectChatGptCodex,
   fetchAiModels,
   fetchAiStatus,
+  getStoredApiBaseUrl,
+  getStoredApiKey,
   runAiAgentTurn,
+  setStoredApiBaseUrl,
+  setStoredApiKey,
   type AiAttachment,
   type AiMessage,
   type AiMode,
@@ -229,12 +234,22 @@ export function AiDrawer({
   canUndoAi,
   onUndoAi,
 }: AiDrawerProps) {
-  const [provider, setProvider] = useState<AiProvider>('chatgpt-codex')
+  const [provider, setProvider] = useState<AiProvider>(() =>
+    getStoredApiKey() ? 'openai-api' : 'chatgpt-codex',
+  )
   const [mode, setMode] = useState<AiMode>('execute')
   const [models, setModels] = useState<AiModelInfo[]>([])
-  const [model, setModel] = useState('')
+  const [modelByProvider, setModelByProvider] = useState<Partial<Record<AiProvider, string>>>({})
   const [reasoningEffort, setReasoningEffort] = useState('')
   const [status, setStatus] = useState<AiStatus | null>(null)
+  const [savedApiKey, setSavedApiKey] = useState(() => getStoredApiKey())
+  const [savedApiBaseUrl, setSavedApiBaseUrl] = useState(() => getStoredApiBaseUrl())
+  const [apiKeyDraft, setApiKeyDraft] = useState(() => getStoredApiKey())
+  const [apiBaseUrlDraft, setApiBaseUrlDraft] = useState(
+    () => getStoredApiBaseUrl() || DEFAULT_API_BASE_URL,
+  )
+  const [showApiKey, setShowApiKey] = useState(false)
+  const [editingApiKey, setEditingApiKey] = useState(false)
   const [connecting, setConnecting] = useState(false)
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
 
@@ -253,23 +268,43 @@ export function AiDrawer({
   const listEndRef = useRef<HTMLDivElement | null>(null)
   const abortRef = useRef<AbortController | null>(null)
 
+  const model = useMemo(() => {
+    const saved = modelByProvider[provider]
+    if (saved && models.some((m) => m.id === saved)) return saved
+    return models[0]?.id ?? ''
+  }, [modelByProvider, provider, models])
+
   const selectedModelInfo = useMemo(
     () => models.find((m) => m.id === model) ?? models[0] ?? null,
     [models, model],
   )
 
-  const reasoningLevels = selectedModelInfo?.reasoningEfforts ?? []
+  const reasoningLevels = useMemo(
+    () => selectedModelInfo?.reasoningEfforts ?? [],
+    [selectedModelInfo],
+  )
+
+  const effectiveReasoningEffort = useMemo(() => {
+    if (!selectedModelInfo || reasoningLevels.length === 0) return ''
+    if (reasoningLevels.some((l) => l.effort === reasoningEffort)) {
+      return reasoningEffort
+    }
+    if (reasoningLevels.some((l) => l.effort === selectedModelInfo.defaultReasoningEffort)) {
+      return selectedModelInfo.defaultReasoningEffort
+    }
+    return reasoningLevels[0].effort
+  }, [selectedModelInfo, reasoningLevels, reasoningEffort])
 
   const activeEffortDescription = useMemo(() => {
-    const found = reasoningLevels.find((l) => l.effort === reasoningEffort)
+    const found = reasoningLevels.find((l) => l.effort === effectiveReasoningEffort)
     return found?.description || ''
-  }, [reasoningLevels, reasoningEffort])
+  }, [reasoningLevels, effectiveReasoningEffort])
 
   const refreshStatus = async () => {
     try {
       const s = await fetchAiStatus()
       setStatus(s)
-      if (!s.codexLoggedIn && s.apiKeyConfigured) {
+      if (!s.codexLoggedIn && (s.apiKeyConfigured || Boolean(getStoredApiKey()))) {
         setProvider('openai-api')
       }
     } catch {
@@ -279,7 +314,22 @@ export function AiDrawer({
 
   useEffect(() => {
     if (!open) return
-    void refreshStatus()
+    let active = true
+    void fetchAiStatus()
+      .then((s) => {
+        if (!active) return
+        setStatus(s)
+        if (!s.codexLoggedIn && (s.apiKeyConfigured || Boolean(getStoredApiKey()))) {
+          setProvider('openai-api')
+        }
+      })
+      .catch(() => {
+        if (!active) return
+        setStatus(null)
+      })
+    return () => {
+      active = false
+    }
   }, [open])
 
   useEffect(() => {
@@ -288,35 +338,16 @@ export function AiDrawer({
     void fetchAiModels(provider).then((list) => {
       if (!active) return
       setModels(list)
-      setModel((prev) => {
-        if (list.some((m) => m.id === prev)) return prev
-        return list[0]?.id || ''
+      setModelByProvider((prev) => {
+        const existing = prev[provider]
+        if (existing && list.some((m) => m.id === existing)) return prev
+        return { ...prev, [provider]: list[0]?.id || '' }
       })
     })
     return () => {
       active = false
     }
   }, [open, provider])
-
-  // Keep reasoning effort valid when switching model
-  useEffect(() => {
-    if (!selectedModelInfo) {
-      setReasoningEffort('')
-      return
-    }
-    const levels = selectedModelInfo.reasoningEfforts
-    if (levels.length === 0) {
-      setReasoningEffort('')
-      return
-    }
-    setReasoningEffort((prev) => {
-      if (levels.some((l) => l.effort === prev)) return prev
-      if (levels.some((l) => l.effort === selectedModelInfo.defaultReasoningEffort)) {
-        return selectedModelInfo.defaultReasoningEffort
-      }
-      return levels[0].effort
-    })
-  }, [selectedModelInfo])
 
   useEffect(() => {
     listEndRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -463,7 +494,7 @@ export function AiDrawer({
       const result = await runAiAgentTurn({
         provider,
         model,
-        reasoningEffort: reasoningLevels.length > 0 ? reasoningEffort : undefined,
+        reasoningEffort: reasoningLevels.length > 0 ? effectiveReasoningEffort : undefined,
         mode: effectiveMode,
         history: nextHistory.map((m) => {
           let content = m.content
@@ -571,12 +602,45 @@ export function AiDrawer({
     textareaRef.current?.focus()
   }
 
+  const handleSaveApiConfig = () => {
+    const cleanKey = apiKeyDraft.trim()
+    const cleanUrl = apiBaseUrlDraft.trim().replace(/\/+$/, '') || DEFAULT_API_BASE_URL
+    setStoredApiKey(cleanKey)
+    setStoredApiBaseUrl(cleanUrl)
+    setSavedApiKey(cleanKey)
+    setSavedApiBaseUrl(cleanUrl === DEFAULT_API_BASE_URL ? '' : cleanUrl)
+    setApiKeyDraft(cleanKey)
+    setApiBaseUrlDraft(cleanUrl)
+    setEditingApiKey(false)
+    setError(null)
+    setStatusMessage(
+      cleanKey
+        ? 'API Key salvata in locale sul dispositivo.'
+        : 'API Key locale rimossa.',
+    )
+    void fetchAiModels('openai-api').then((list) => {
+      setModels(list)
+      setModelByProvider((prev) => {
+        const existing = prev['openai-api']
+        if (existing && list.some((m) => m.id === existing)) return prev
+        return { ...prev, 'openai-api': list[0]?.id || '' }
+      })
+    })
+  }
+
+  const handleClearApiKey = () => {
+    setStoredApiKey('')
+    setSavedApiKey('')
+    setApiKeyDraft('')
+    setEditingApiKey(false)
+    setStatusMessage('API Key locale rimossa.')
+  }
+
   if (!open) return null
 
+  const hasApiKey = Boolean(savedApiKey || status?.apiKeyConfigured)
   const isConnected =
-    provider === 'chatgpt-codex'
-      ? Boolean(status?.codexLoggedIn)
-      : Boolean(status?.apiKeyConfigured)
+    provider === 'chatgpt-codex' ? Boolean(status?.codexLoggedIn) : hasApiKey
 
   return (
     <aside
@@ -624,7 +688,7 @@ export function AiDrawer({
                     : status?.codexInstalled
                       ? 'Disconnesso'
                       : 'CLI assente'
-                  : status?.apiKeyConfigured
+                  : hasApiKey
                     ? 'API attiva'
                     : 'Key assente'}
               </span>
@@ -685,7 +749,9 @@ export function AiDrawer({
             <select
               className="ai-select"
               value={model}
-              onChange={(e) => setModel(e.target.value)}
+              onChange={(e) =>
+                setModelByProvider((prev) => ({ ...prev, [provider]: e.target.value }))
+              }
               aria-label="Modello AI"
             >
               {models.map((m) => (
@@ -709,7 +775,7 @@ export function AiDrawer({
               </span>
               {activeEffortDescription && (
                 <span className="ai-reasoning-hint" title={activeEffortDescription}>
-                  {EFFORT_LABELS[reasoningEffort] || reasoningEffort}
+                  {EFFORT_LABELS[effectiveReasoningEffort] || effectiveReasoningEffort}
                 </span>
               )}
             </div>
@@ -719,7 +785,7 @@ export function AiDrawer({
               aria-label="Livello di ragionamento"
             >
               {reasoningLevels.map((lvl) => {
-                const isActive = lvl.effort === reasoningEffort
+                const isActive = lvl.effort === effectiveReasoningEffort
                 const label = EFFORT_LABELS[lvl.effort] || lvl.effort
                 return (
                   <button
@@ -748,6 +814,99 @@ export function AiDrawer({
           >
             {connecting ? 'Avvio collegamento…' : 'Collega abbonamento ChatGPT'}
           </button>
+        )}
+
+        {provider === 'openai-api' && (!hasApiKey || editingApiKey) && (
+          <div className="ai-apikey-card">
+            <div className="ai-apikey-row">
+              <input
+                type={showApiKey ? 'text' : 'password'}
+                className="ai-apikey-input"
+                value={apiKeyDraft}
+                onChange={(e) => setApiKeyDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    handleSaveApiConfig()
+                  }
+                }}
+                placeholder="Incolla la tua API Key…"
+                autoComplete="off"
+                spellCheck={false}
+                aria-label="API Key"
+              />
+              <button
+                type="button"
+                className="ai-apikey-btn"
+                onClick={() => setShowApiKey((v) => !v)}
+                title={showApiKey ? 'Nascondi chiave' : 'Mostra chiave'}
+              >
+                {showApiKey ? 'Nascondi' : 'Mostra'}
+              </button>
+            </div>
+            <input
+              type="url"
+              className="ai-apikey-input"
+              value={apiBaseUrlDraft}
+              onChange={(e) => setApiBaseUrlDraft(e.target.value)}
+              placeholder={DEFAULT_API_BASE_URL}
+              autoComplete="off"
+              spellCheck={false}
+              aria-label="Endpoint API"
+            />
+            <div className="ai-apikey-actions">
+              <button
+                type="button"
+                className="ai-apikey-btn is-primary"
+                onClick={handleSaveApiConfig}
+              >
+                Salva in locale
+              </button>
+              {editingApiKey && (
+                <button
+                  type="button"
+                  className="ai-apikey-btn"
+                  onClick={() => {
+                    setApiKeyDraft(savedApiKey)
+                    setApiBaseUrlDraft(savedApiBaseUrl || DEFAULT_API_BASE_URL)
+                    setEditingApiKey(false)
+                  }}
+                >
+                  Annulla
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {provider === 'openai-api' && hasApiKey && !editingApiKey && (
+          <div className="ai-apikey-summary">
+            <span>
+              {savedApiKey ? 'API Key salvata in locale' : 'API Key attiva da .env'}
+            </span>
+            <div className="ai-apikey-summary-actions">
+              <button
+                type="button"
+                className="ai-apikey-link"
+                onClick={() => {
+                  setApiKeyDraft(savedApiKey)
+                  setApiBaseUrlDraft(savedApiBaseUrl || status?.apiBaseUrl || DEFAULT_API_BASE_URL)
+                  setEditingApiKey(true)
+                }}
+              >
+                Modifica
+              </button>
+              {savedApiKey && (
+                <button
+                  type="button"
+                  className="ai-apikey-link is-danger"
+                  onClick={handleClearApiKey}
+                >
+                  Rimuovi
+                </button>
+              )}
+            </div>
+          </div>
         )}
 
         {statusMessage && <div className="ai-banner">{statusMessage}</div>}
@@ -882,8 +1041,8 @@ export function AiDrawer({
               <span className="ai-thinking-label">
                 {liveStep > 1
                   ? `Passaggio ${liveStep}/8…`
-                  : reasoningLevels.length > 0 && reasoningEffort
-                    ? `Ragionamento ${EFFORT_LABELS[reasoningEffort]?.toLowerCase() || reasoningEffort}`
+                  : reasoningLevels.length > 0 && effectiveReasoningEffort
+                    ? `Ragionamento ${EFFORT_LABELS[effectiveReasoningEffort]?.toLowerCase() || effectiveReasoningEffort}`
                     : 'Elaborazione'}
               </span>
               <button

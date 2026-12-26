@@ -46,12 +46,28 @@ interface Sf2Instrument {
   zones: Sf2Zone[]
 }
 
+interface ResolvedSf2Zone {
+  pZone: Sf2Zone
+  iZone: Sf2Zone
+  hdr: Sf2SampleHeader
+  sampleId: number
+  rootKey: number
+  pitchOffset: number
+  attenLinear: number
+  attackSec: number
+  releaseSec: number
+  shouldLoop: boolean
+  loopStartSec: number
+  loopEndSec: number
+}
+
 export interface Sf2Bank {
   samples: Int16Array
   sampleHeaders: Sf2SampleHeader[]
   presets: Map<string, Sf2Preset>
   instruments: Sf2Instrument[]
   bufferCache: WeakMap<BaseAudioContext, Map<number, AudioBuffer>>
+  zoneCache: Map<number, ResolvedSf2Zone | null>
 }
 
 function readFourCC(view: DataView, offset: number): string {
@@ -282,8 +298,11 @@ export function parseSf2(arrayBuffer: ArrayBuffer): Sf2Bank {
     presets,
     instruments,
     bufferCache: new WeakMap(),
+    zoneCache: new Map(),
   }
 }
+
+const INV_32768 = 1 / 32768
 
 function getSampleAudioBuffer(
   bank: Sf2Bank,
@@ -303,11 +322,109 @@ function getSampleAudioBuffer(
   const length = hdr.end - hdr.start
   const buf = ctx.createBuffer(1, length, hdr.sampleRate)
   const data = buf.getChannelData(0)
+  const samples = bank.samples
+  const start = hdr.start
   for (let i = 0; i < length; i++) {
-    data[i] = bank.samples[hdr.start + i] / 32768
+    data[i] = samples[start + i] * INV_32768
   }
   map.set(sampleId, buf)
   return buf
+}
+
+function resolveZone(
+  bank: Sf2Bank,
+  isPercussion: boolean,
+  program: number,
+  midi: number,
+  velMidi: number,
+): ResolvedSf2Zone | null {
+  const progNum = isPercussion ? 0 : Math.max(0, Math.min(127, program))
+  const clampedMidi = Math.max(0, Math.min(127, midi))
+  const cacheKey =
+    ((isPercussion ? 1 : 0) << 21) | (progNum << 14) | (clampedMidi << 7) | velMidi
+  const cached = bank.zoneCache.get(cacheKey)
+  if (cached !== undefined) return cached
+
+  const bankNum = isPercussion ? 128 : 0
+  const preset =
+    bank.presets.get(`${bankNum}:${progNum}`) ??
+    bank.presets.get(`0:${progNum}`) ??
+    bank.presets.get('0:0')
+  if (!preset) {
+    bank.zoneCache.set(cacheKey, null)
+    return null
+  }
+
+  const pZone =
+    preset.zones.find(
+      (z) =>
+        clampedMidi >= z.keyLo &&
+        clampedMidi <= z.keyHi &&
+        velMidi >= z.velLo &&
+        velMidi <= z.velHi,
+    ) ?? preset.zones[0]
+  if (!pZone || pZone.instrumentId === undefined) {
+    bank.zoneCache.set(cacheKey, null)
+    return null
+  }
+
+  const inst = bank.instruments[pZone.instrumentId]
+  if (!inst) {
+    bank.zoneCache.set(cacheKey, null)
+    return null
+  }
+  const iZone =
+    inst.zones.find(
+      (z) =>
+        clampedMidi >= z.keyLo &&
+        clampedMidi <= z.keyHi &&
+        velMidi >= z.velLo &&
+        velMidi <= z.velHi,
+    ) ??
+    inst.zones.find((z) => clampedMidi >= z.keyLo && clampedMidi <= z.keyHi) ??
+    inst.zones[0]
+  if (!iZone || iZone.sampleId === undefined) {
+    bank.zoneCache.set(cacheKey, null)
+    return null
+  }
+
+  const hdr = bank.sampleHeaders[iZone.sampleId]
+  if (!hdr || hdr.end <= hdr.start || hdr.sampleRate <= 0) {
+    bank.zoneCache.set(cacheKey, null)
+    return null
+  }
+
+  const rootKey =
+    iZone.overridingRootKey >= 0 && iZone.overridingRootKey <= 127
+      ? iZone.overridingRootKey
+      : hdr.originalPitch <= 127
+        ? hdr.originalPitch
+        : 60
+
+  const pitchOffset =
+    clampedMidi -
+    rootKey +
+    iZone.coarseTune +
+    pZone.coarseTune +
+    (iZone.fineTune + pZone.fineTune + hdr.pitchCorrection) / 100
+
+  const shouldLoop = (iZone.sampleModes & 1) === 1 && hdr.endLoop > hdr.startLoop + 32
+  const resolved: ResolvedSf2Zone = {
+    pZone,
+    iZone,
+    hdr,
+    sampleId: iZone.sampleId,
+    rootKey,
+    pitchOffset,
+    attenLinear: Math.pow(10, -(iZone.attenuationDb + pZone.attenuationDb) / 20),
+    attackSec: Math.min(0.08, iZone.attackSec),
+    releaseSec: Math.min(1.4, Math.max(0.06, iZone.releaseSec)),
+    shouldLoop,
+    loopStartSec: shouldLoop ? (hdr.startLoop - hdr.start) / hdr.sampleRate : 0,
+    loopEndSec: shouldLoop ? (hdr.endLoop - hdr.start) / hdr.sampleRate : 0,
+  }
+  bank.zoneCache.set(cacheKey, resolved)
+  return resolved
 }
 
 /**
@@ -327,88 +444,40 @@ export function scheduleSf2Note(
     durationSec: number
   },
 ): { source: AudioBufferSourceNode; gain: GainNode } | null {
-  const bankNum = params.isPercussion ? 128 : 0
-  const progNum = params.isPercussion ? 0 : Math.max(0, Math.min(127, params.program))
-  const preset =
-    bank.presets.get(`${bankNum}:${progNum}`) ??
-    bank.presets.get(`0:${progNum}`) ??
-    bank.presets.get('0:0')
-  if (!preset) return null
-
   const velMidi = Math.max(1, Math.min(127, Math.round(params.velocity * 127)))
-  const pZone =
-    preset.zones.find(
-      (z) =>
-        params.midi >= z.keyLo &&
-        params.midi <= z.keyHi &&
-        velMidi >= z.velLo &&
-        velMidi <= z.velHi,
-    ) ?? preset.zones[0]
-  if (!pZone || pZone.instrumentId === undefined) return null
+  const resolved = resolveZone(bank, params.isPercussion, params.program, params.midi, velMidi)
+  if (!resolved) return null
 
-  const inst = bank.instruments[pZone.instrumentId]
-  if (!inst) return null
-  const iZone =
-    inst.zones.find(
-      (z) =>
-        params.midi >= z.keyLo &&
-        params.midi <= z.keyHi &&
-        velMidi >= z.velLo &&
-        velMidi <= z.velHi,
-    ) ??
-    inst.zones.find((z) => params.midi >= z.keyLo && params.midi <= z.keyHi) ??
-    inst.zones[0]
-  if (!iZone || iZone.sampleId === undefined) return null
-
-  const hdr = bank.sampleHeaders[iZone.sampleId]
-  const buf = getSampleAudioBuffer(bank, ctx, iZone.sampleId)
-  if (!hdr || !buf) return null
-
-  const rootKey =
-    iZone.overridingRootKey >= 0 && iZone.overridingRootKey <= 127
-      ? iZone.overridingRootKey
-      : hdr.originalPitch <= 127
-        ? hdr.originalPitch
-        : 60
-
-  const semitoneDiff =
-    params.midi -
-    rootKey +
-    iZone.coarseTune +
-    pZone.coarseTune +
-    (iZone.fineTune + pZone.fineTune + hdr.pitchCorrection) / 100
+  const buf = getSampleAudioBuffer(bank, ctx, resolved.sampleId)
+  if (!buf) return null
 
   const src = ctx.createBufferSource()
   src.buffer = buf
-  src.playbackRate.setValueAtTime(Math.pow(2, semitoneDiff / 12), params.startTime)
+  src.playbackRate.setValueAtTime(Math.pow(2, resolved.pitchOffset / 12), params.startTime)
 
-  const shouldLoop = (iZone.sampleModes & 1) === 1 && hdr.endLoop > hdr.startLoop + 32
-  if (shouldLoop) {
+  if (resolved.shouldLoop) {
     src.loop = true
-    src.loopStart = (hdr.startLoop - hdr.start) / hdr.sampleRate
-    src.loopEnd = (hdr.endLoop - hdr.start) / hdr.sampleRate
+    src.loopStart = resolved.loopStartSec
+    src.loopEnd = resolved.loopEndSec
   }
 
   const gain = ctx.createGain()
-  const attenLinear = Math.pow(10, -(iZone.attenuationDb + pZone.attenuationDb) / 20)
-  const peak = Math.min(0.95, Math.max(0.02, params.velocity * attenLinear * 0.48))
-  const attack = Math.min(0.08, iZone.attackSec)
-  const release = Math.min(1.4, Math.max(0.06, iZone.releaseSec))
+  const peak = Math.min(0.95, Math.max(0.02, params.velocity * resolved.attenLinear * 0.48))
   const dur = Math.max(0.04, params.durationSec)
 
   gain.gain.setValueAtTime(0.0001, params.startTime)
-  gain.gain.linearRampToValueAtTime(peak, params.startTime + attack)
+  gain.gain.linearRampToValueAtTime(peak, params.startTime + resolved.attackSec)
   if (params.isPercussion) {
     gain.gain.exponentialRampToValueAtTime(0.0001, params.startTime + Math.max(dur, 0.45))
   } else {
     gain.gain.setValueAtTime(peak, params.startTime + dur)
-    gain.gain.exponentialRampToValueAtTime(0.0001, params.startTime + dur + release)
+    gain.gain.exponentialRampToValueAtTime(0.0001, params.startTime + dur + resolved.releaseSec)
   }
 
   src.connect(gain)
   gain.connect(destination)
 
-  const stopAt = params.startTime + dur + (params.isPercussion ? 0.5 : release + 0.04)
+  const stopAt = params.startTime + dur + (params.isPercussion ? 0.5 : resolved.releaseSec + 0.04)
   src.start(params.startTime)
   src.stop(stopAt)
 

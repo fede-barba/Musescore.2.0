@@ -1,18 +1,55 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AiDrawer } from './AiDrawer'
 import {
-  cloneScoreSnapshot,
-  type ScoreController,
-  type ScoreSnapshot,
-} from './aiTools'
-import { MixerPanel } from './MixerPanel'
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
+import type { ScoreController } from './aiTools'
 import { MusicPalettes } from './MusicPalettes'
 import {
+  StudioPromptModal,
+  StudioToastStack,
+  type PromptDialogRequest,
+  type StudioToastItem,
+} from './StudioDialog'
+import {
+  AccidentalIcon,
+  AudioWaveIcon,
+  AugmentationDotIcon,
+  ChevronDownIcon,
+  CloseIcon,
+  ExportIcon,
+  FileNewIcon,
+  FolderIcon,
+  ImportIcon,
+  MinusIcon,
+  MixerIcon,
+  NoteDurationIcon,
+  NoteInputIcon,
+  PageMinusIcon,
+  PagePlusIcon,
+  PlayIcon,
+  PlusIcon,
+  PrintIcon,
+  RedoIcon,
+  SaveIcon,
+  SidebarIcon,
+  SparklesIcon,
+  StopIcon,
+  TrashIcon,
+  UndoIcon,
+} from './StudioIcons'
+import {
   StaffSystem,
-  computeLeftMargin,
+  type PlayheadBus,
   type PlayheadState,
   type SelectedEventRef,
 } from './StaffSystem'
+import { computeLeftMargin } from '../music/layout'
 import {
   playMidiPreview,
   playNote,
@@ -22,8 +59,6 @@ import {
   renderScoreToAudioBuffer,
   stopScorePlayback,
 } from '../music/audioEngine'
-import { exportToMidiBytes, importFromMidiBytes } from '../music/io/midiFile'
-import { exportToMusicXml, importFromMusicXml } from '../music/io/musicXml'
 import {
   deserializeScoreJson,
   downloadBlob,
@@ -31,7 +66,6 @@ import {
   saveAutosave,
   serializeScoreJson,
 } from '../music/io/nativeJson'
-import { encodeAudioBufferToWav } from '../music/io/wavExport'
 import {
   WebMidiManager,
   midiToStaffPitch,
@@ -43,8 +77,8 @@ import {
   getEffectiveKeySignature,
   getEffectiveTimeSignature,
   getMeasureCapacityBeats,
+  insertEventIntoScore,
   respellEnharmonic,
-  splitNoteAcrossBarline,
   transposePitchChromatic,
 } from '../music/theory'
 import {
@@ -54,10 +88,9 @@ import {
   DURATION_META,
   DURATION_ORDER,
   MAX_STEP,
+  MEASURE_COUNT,
   MIN_STEP,
-  SMUFL,
   emptySpanners,
-  getEventBeats,
   getEventNotes,
   measureKey,
   migrateScoreSnapshot,
@@ -77,25 +110,28 @@ import {
   type OrnamentType,
   type PitchNote,
   type ScoreEvent,
+  type ScoreSnapshot,
   type TimeSignature,
   type TupletInfo,
   type Voice,
 } from '../music/types'
 import './ScoreSheet.css'
 
+const AiDrawer = lazy(() =>
+  import('./AiDrawer').then((m) => ({ default: m.AiDrawer })),
+)
+const MixerPanel = lazy(() =>
+  import('./MixerPanel').then((m) => ({ default: m.MixerPanel })),
+)
+
+const EMPTY_SELECTED_EVENTS: SelectedEventRef[] = []
+
+function cloneSnapshot(snapshot: ScoreSnapshot): ScoreSnapshot {
+  return structuredClone(snapshot)
+}
+
 const PAGE_W_PX = 820
 const PAGE_H_PX = 1160 // A4 portrait ratio (210:297)
-
-const PALETTE_GLYPH: Record<Duration, string> = {
-  sixtyFourth: SMUFL.note64thUp,
-  thirtySecond: SMUFL.note32ndUp,
-  sixteenth: SMUFL.note16thUp,
-  eighth: SMUFL.note8thUp,
-  quarter: SMUFL.noteQuarterUp,
-  half: SMUFL.noteHalfUp,
-  whole: SMUFL.noteWhole,
-  breve: SMUFL.noteDoubleWhole,
-}
 
 const ACCIDENTAL_BUTTONS: Accidental[] = ['doubleFlat', 'flat', 'natural', 'sharp', 'doubleSharp']
 
@@ -121,9 +157,9 @@ const INITIAL_SCORE: ScoreSnapshot = migrateScoreSnapshot({
   measures: {},
 })
 
-export function ScoreSheet() {
-  const [committedScore, setCommittedScore] = useState<ScoreSnapshot>(
-    () => loadAutosave() ?? INITIAL_SCORE,
+export function ScoreSheet({ startFresh = false }: { startFresh?: boolean } = {}) {
+  const [committedScore, setCommittedScore] = useState<ScoreSnapshot>(() =>
+    startFresh ? cloneSnapshot(INITIAL_SCORE) : (loadAutosave() ?? INITIAL_SCORE),
   )
   const [undoStack, setUndoStack] = useState<ScoreSnapshot[]>([])
   const [redoStack, setRedoStack] = useState<ScoreSnapshot[]>([])
@@ -132,23 +168,48 @@ export function ScoreSheet() {
 
   const committedRef = useRef<ScoreSnapshot>(committedScore)
   const draftRef = useRef<ScoreSnapshot | null>(aiDraft)
+  const activeScore = aiDraft && !viewingOriginal ? aiDraft : committedScore
+  const activeScoreRef = useRef<ScoreSnapshot>(activeScore)
   useEffect(() => {
     committedRef.current = committedScore
     draftRef.current = aiDraft
-  }, [committedScore, aiDraft])
+    activeScoreRef.current = activeScore
+  }, [committedScore, aiDraft, activeScore])
 
-  // Preload offline TimGM6mb.sf2 SoundFont on mount
+  // Defer SoundFont2 (6 MB) preload until after first paint so startup stays instant
   useEffect(() => {
-    void preloadAudioEngine()
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+      cancelIdleCallback?: (id: number) => void
+    }
+    if (typeof win.requestIdleCallback === 'function') {
+      const id = win.requestIdleCallback(() => void preloadAudioEngine(), { timeout: 600 })
+      return () => win.cancelIdleCallback?.(id)
+    }
+    const timer = window.setTimeout(() => void preloadAudioEngine(), 250)
+    return () => window.clearTimeout(timer)
   }, [])
 
-  // Debounced autosave to localStorage
+  // Debounced idle autosave to localStorage
   useEffect(() => {
-    const t = window.setTimeout(() => saveAutosave(committedScore), 600)
-    return () => window.clearTimeout(t)
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+      cancelIdleCallback?: (id: number) => void
+    }
+    let idleId: number | null = null
+    const t = window.setTimeout(() => {
+      if (typeof win.requestIdleCallback === 'function') {
+        idleId = win.requestIdleCallback(() => saveAutosave(committedScore), { timeout: 1200 })
+      } else {
+        saveAutosave(committedScore)
+      }
+    }, 600)
+    return () => {
+      window.clearTimeout(t)
+      if (idleId !== null) win.cancelIdleCallback?.(idleId)
+    }
   }, [committedScore])
 
-  const activeScore = aiDraft && !viewingOriginal ? aiDraft : committedScore
   const { title, subtitle, composer, tempo, voices, pageCount } = activeScore
 
   const updateActiveScore = useCallback(
@@ -158,16 +219,21 @@ export function ScoreSheet() {
           const base = prev ?? committedRef.current
           const next = updater(base)
           draftRef.current = next
+          activeScoreRef.current = next
           return next
         })
       } else {
         setCommittedScore((prev) => {
           const next = updater(prev)
+          if (next === prev) return prev
           if (recordHistory) {
-            setUndoStack((s) => [...s.slice(-79), cloneScoreSnapshot(prev)])
+            setUndoStack((s) => [...s.slice(-79), prev])
             setRedoStack([])
           }
           committedRef.current = next
+          if (!draftRef.current || viewingOriginal) {
+            activeScoreRef.current = next
+          }
           return next
         })
       }
@@ -179,8 +245,9 @@ export function ScoreSheet() {
     setUndoStack((prev) => {
       if (prev.length === 0) return prev
       const restored = prev[prev.length - 1]
-      setRedoStack((r) => [...r.slice(-79), cloneScoreSnapshot(committedRef.current)])
+      setRedoStack((r) => [...r.slice(-79), committedRef.current])
       committedRef.current = restored
+      if (!draftRef.current) activeScoreRef.current = restored
       setCommittedScore(restored)
       return prev.slice(0, -1)
     })
@@ -190,8 +257,9 @@ export function ScoreSheet() {
     setRedoStack((prev) => {
       if (prev.length === 0) return prev
       const restored = prev[prev.length - 1]
-      setUndoStack((u) => [...u.slice(-79), cloneScoreSnapshot(committedRef.current)])
+      setUndoStack((u) => [...u.slice(-79), committedRef.current])
       committedRef.current = restored
+      if (!draftRef.current) activeScoreRef.current = restored
       setCommittedScore(restored)
       return prev.slice(0, -1)
     })
@@ -217,7 +285,26 @@ export function ScoreSheet() {
   // Playback & Mixer state
   const [isPlaying, setIsPlaying] = useState(false)
   const [playingMeasureIndex, setPlayingMeasureIndex] = useState<number | null>(null)
-  const [playhead, setPlayhead] = useState<PlayheadState | null>(null)
+  const playheadCurrentRef = useRef<PlayheadState | null>(null)
+  const playheadSubsRef = useRef<Set<(pos: PlayheadState | null) => void>>(new Set())
+  const emitPlayhead = useCallback((pos: PlayheadState | null) => {
+    playheadCurrentRef.current = pos
+    for (const listener of playheadSubsRef.current) {
+      listener(pos)
+    }
+  }, [])
+  const playheadBus = useMemo<PlayheadBus>(
+    () => ({
+      subscribe: (listener) => {
+        playheadSubsRef.current.add(listener)
+        return () => {
+          playheadSubsRef.current.delete(listener)
+        }
+      },
+      getCurrent: () => playheadCurrentRef.current,
+    }),
+    [],
+  )
   const [metronome, setMetronome] = useState(false)
   const [countIn, setCountIn] = useState(false)
   const [loop, setLoop] = useState(false)
@@ -241,12 +328,71 @@ export function ScoreSheet() {
   const [selectedEvents, setSelectedEvents] = useState<SelectedEventRef[]>([])
   const [clipboard, setClipboard] = useState<ScoreEvent[]>([])
   const [aiOpen, setAiOpen] = useState(false)
+  const [aiEverOpened, setAiEverOpened] = useState(false)
   const [sidebarOpen, setSidebarOpen] = useState(true)
+  const [focusedVoiceId, setFocusedVoiceId] = useState<string | null>(null)
+  const [promptDialog, setPromptDialog] = useState<PromptDialogRequest | null>(null)
+  const [toasts, setToasts] = useState<StudioToastItem[]>([])
   const fileImportRef = useRef<HTMLInputElement | null>(null)
+  const fileMenuWrapRef = useRef<HTMLDivElement | null>(null)
+  const toastIdRef = useRef(1)
+
+  const pushToast = useCallback((message: string, kind: StudioToastItem['kind'] = 'info') => {
+    const id = toastIdRef.current++
+    setToasts((prev) => [...prev.slice(-2), { id, kind, message }])
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id))
+    }, 3600)
+  }, [])
+
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id))
+  }, [])
+
+  useEffect(() => {
+    if (!fileMenuOpen) return
+    const handleMouseDown = (e: MouseEvent) => {
+      if (fileMenuWrapRef.current && !fileMenuWrapRef.current.contains(e.target as Node)) {
+        setFileMenuOpen(false)
+      }
+    }
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setFileMenuOpen(false)
+    }
+    window.addEventListener('mousedown', handleMouseDown)
+    window.addEventListener('keydown', handleKeyDown)
+    return () => {
+      window.removeEventListener('mousedown', handleMouseDown)
+      window.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [fileMenuOpen])
 
   const primarySelection = selectedEvents[selectedEvents.length - 1] ?? null
+  const primarySelectionRef = useRef<SelectedEventRef | null>(primarySelection)
+  useEffect(() => {
+    primarySelectionRef.current = primarySelection
+  }, [primarySelection])
   const activeMeasureIdx = primarySelection?.measureIndex ?? 0
-  const activeVoiceId = primarySelection?.voiceId ?? voices[0]?.id ?? 'voice-1'
+  const fallbackVoiceId =
+    focusedVoiceId && voices.some((v) => v.id === focusedVoiceId)
+      ? focusedVoiceId
+      : (voices[0]?.id ?? 'voice-1')
+  const activeVoiceId = primarySelection?.voiceId ?? fallbackVoiceId
+
+  // Pre-slice selected events per system so selecting in system 0 never re-renders systems 1..N
+  const selectedEventsBySystem = useMemo(() => {
+    const map = new Map<number, SelectedEventRef[]>()
+    for (const sel of selectedEvents) {
+      const sysIdx = Math.floor(sel.measureIndex / MEASURE_COUNT)
+      let arr = map.get(sysIdx)
+      if (!arr) {
+        arr = []
+        map.set(sysIdx, arr)
+      }
+      arr.push(sel)
+    }
+    return map
+  }, [selectedEvents])
 
   useEffect(() => {
     return () => {
@@ -255,8 +401,9 @@ export function ScoreSheet() {
     }
   }, [])
 
-  // Viewport pan & zoom
+  // Viewport pan & zoom (ref-driven transform for 0 React re-renders during pan/zoom)
   const viewportRef = useRef<HTMLDivElement | null>(null)
+  const stageRef = useRef<HTMLDivElement | null>(null)
   const dragRef = useRef<{
     pointerId: number
     startX: number
@@ -267,8 +414,8 @@ export function ScoreSheet() {
   const [isPanning, setIsPanning] = useState(false)
 
   const getCenteredView = useCallback((isSidebarVisible = true) => {
-    const headerH = 90
-    const sideW = isSidebarVisible && window.innerWidth > 900 ? 248 : 0
+    const headerH = 102
+    const sideW = isSidebarVisible && window.innerWidth > 900 ? 272 : 0
     const viewW = Math.max(320, window.innerWidth - sideW)
     const viewH = Math.max(320, window.innerHeight - headerH)
     const padX = 56
@@ -280,7 +427,48 @@ export function ScoreSheet() {
     return { x, y, zoom: initialZoom }
   }, [])
 
-  const [camera, setCamera] = useState(() => getCenteredView(true))
+  const [initialCamera] = useState(() => getCenteredView(true))
+  const cameraRef = useRef(initialCamera)
+  const cameraRafRef = useRef<number | null>(null)
+  const [zoomPercent, setZoomPercent] = useState(() =>
+    Math.round(initialCamera.zoom * 100),
+  )
+
+  const flushCameraTransform = useCallback(() => {
+    cameraRafRef.current = null
+    const stage = stageRef.current
+    if (!stage) return
+    const cam = cameraRef.current
+    stage.style.transform = `translate3d(${cam.x}px, ${cam.y}px, 0) scale(${cam.zoom})`
+  }, [])
+
+  const setCameraImperative = useCallback(
+    (next: { x: number; y: number; zoom: number }, immediate = false) => {
+      cameraRef.current = next
+      const pct = Math.round(next.zoom * 100)
+      setZoomPercent((prev) => (prev === pct ? prev : pct))
+      if (immediate) {
+        if (cameraRafRef.current !== null) {
+          window.cancelAnimationFrame(cameraRafRef.current)
+          cameraRafRef.current = null
+        }
+        flushCameraTransform()
+      } else if (cameraRafRef.current === null) {
+        cameraRafRef.current = window.requestAnimationFrame(flushCameraTransform)
+      }
+    },
+    [flushCameraTransform],
+  )
+
+  useLayoutEffect(() => {
+    flushCameraTransform()
+    return () => {
+      if (cameraRafRef.current !== null) {
+        window.cancelAnimationFrame(cameraRafRef.current)
+        cameraRafRef.current = null
+      }
+    }
+  }, [flushCameraTransform])
 
   const handleDeleteSelected = useCallback(() => {
     if (selectedEvents.length === 0) return
@@ -306,19 +494,22 @@ export function ScoreSheet() {
 
   const handleInsertEvent = useCallback(
     (voice: Voice, measureIndex: number, step: number, shiftChord = false) => {
+      const currentScore = activeScoreRef.current
+      const currentPrimary = primarySelectionRef.current
+      const currentTempo = Number(currentScore.tempo) || 120
       const key = measureKey(voice.id, measureIndex, activeLayer)
 
       // Shift+click adds pitch to the currently selected note (chord building)
       if (
         shiftChord &&
-        primarySelection &&
-        primarySelection.key === key &&
+        currentPrimary &&
+        currentPrimary.key === key &&
         !inputRest
       ) {
         updateActiveScore((prev) => {
           const list = prev.measures[key] ?? []
           const nextList = list.map((ev) => {
-            if (ev.id !== primarySelection.eventId || ev.kind !== 'note') return ev
+            if (ev.id !== currentPrimary.eventId || ev.kind !== 'note') return ev
             const existing = getEventNotes(ev)
             if (existing.some((n) => n.step === step)) return ev
             const newNote: PitchNote = {
@@ -332,14 +523,14 @@ export function ScoreSheet() {
         })
         playNote(
           step,
-          getEffectiveClef(activeScore, voice.id, measureIndex),
+          getEffectiveClef(currentScore, voice.id, measureIndex),
           activeDuration,
           activeAccidental,
-          Number(tempo) || 120,
+          currentTempo,
           inputDots,
           inputTuplet ?? false,
           {
-            keySignature: getEffectiveKeySignature(activeScore, measureIndex),
+            keySignature: getEffectiveKeySignature(currentScore, measureIndex),
             program: voice.instrumentProgram,
             transposeSemitones: voice.transposeSemitones,
             isPercussion: voice.isPercussion,
@@ -362,47 +553,41 @@ export function ScoreSheet() {
             tuplet: inputTuplet ?? undefined,
           })
 
-      updateActiveScore((prev) => {
-        const currentList = prev.measures[key] ?? []
-        const capacity = getMeasureCapacityBeats(prev, measureIndex)
-        const used = currentList.reduce((s, e) => s + getEventBeats(e), 0)
-        const remaining = capacity - used
-
-        // Auto-split across barline with tie if a note overflows remaining beats in this measure
-        if (newEvent.kind === 'note' && remaining > 0.05 && getEventBeats(newEvent) > remaining + 0.01) {
-          const [part1, part2] = splitNoteAcrossBarline(newEvent, remaining)
-          const nextKey = measureKey(voice.id, measureIndex + 1, activeLayer)
-          const nextMeasures = {
-            ...prev.measures,
-            [key]: [...currentList, part1],
-          }
-          if (part2) {
-            nextMeasures[nextKey] = [part2, ...(prev.measures[nextKey] ?? [])]
-          }
-          return { ...prev, measures: nextMeasures }
-        }
-
-        return {
-          ...prev,
-          measures: { ...prev.measures, [key]: [...currentList, newEvent] },
-        }
-      })
+      // Compute placement once and reuse its resulting snapshot
+      const inserted = insertEventIntoScore(
+        currentScore,
+        voice.id,
+        measureIndex,
+        activeLayer,
+        newEvent,
+      )
+      updateActiveScore((prev) =>
+        prev === currentScore
+          ? inserted.snapshot
+          : insertEventIntoScore(prev, voice.id, measureIndex, activeLayer, newEvent).snapshot,
+      )
 
       setSelectedEvents([
-        { key, eventId: id, voiceId: voice.id, measureIndex, layer: activeLayer },
+        {
+          key: inserted.key,
+          eventId: inserted.eventId,
+          voiceId: voice.id,
+          measureIndex: inserted.measureIndex,
+          layer: activeLayer,
+        },
       ])
 
       if (newEvent.kind === 'note') {
         playNote(
           newEvent.step,
-          getEffectiveClef(activeScore, voice.id, measureIndex),
+          getEffectiveClef(inserted.snapshot, voice.id, inserted.measureIndex),
           newEvent.duration,
           newEvent.accidental,
-          Number(tempo) || 120,
+          currentTempo,
           newEvent.dots ?? 0,
           newEvent.tuplet ?? false,
           {
-            keySignature: getEffectiveKeySignature(activeScore, measureIndex),
+            keySignature: getEffectiveKeySignature(inserted.snapshot, inserted.measureIndex),
             program: voice.instrumentProgram,
             transposeSemitones: voice.transposeSemitones,
             isPercussion: voice.isPercussion,
@@ -414,18 +599,19 @@ export function ScoreSheet() {
       activeAccidental,
       activeDuration,
       activeLayer,
-      activeScore,
       inputDots,
       inputRest,
       inputTuplet,
-      primarySelection,
-      tempo,
       updateActiveScore,
     ],
   )
 
   const handleSelectEvent = useCallback(
     (ref: SelectedEventRef, voice: Voice, event: ScoreEvent, e: React.MouseEvent) => {
+      const currentScore = activeScoreRef.current
+      const currentPrimary = primarySelectionRef.current
+      const currentTempo = Number(currentScore.tempo) || 120
+
       if (e.ctrlKey || e.metaKey) {
         setSelectedEvents((prev) => {
           const exists = prev.some((s) => s.eventId === ref.eventId && s.key === ref.key)
@@ -433,9 +619,9 @@ export function ScoreSheet() {
             ? prev.filter((s) => !(s.eventId === ref.eventId && s.key === ref.key))
             : [...prev, ref]
         })
-      } else if (e.shiftKey && primarySelection && primarySelection.key === ref.key) {
-        const list = activeScore.measures[ref.key] ?? []
-        const i1 = list.findIndex((ev) => ev.id === primarySelection.eventId)
+      } else if (e.shiftKey && currentPrimary && currentPrimary.key === ref.key) {
+        const list = currentScore.measures[ref.key] ?? []
+        const i1 = list.findIndex((ev) => ev.id === currentPrimary.eventId)
         const i2 = list.findIndex((ev) => ev.id === ref.eventId)
         if (i1 !== -1 && i2 !== -1) {
           const lo = Math.min(i1, i2)
@@ -453,15 +639,15 @@ export function ScoreSheet() {
       }
 
       if (event.kind === 'note') {
-        const clef = getEffectiveClef(activeScore, voice.id, ref.measureIndex)
-        const ks = getEffectiveKeySignature(activeScore, ref.measureIndex)
+        const clef = getEffectiveClef(currentScore, voice.id, ref.measureIndex)
+        const ks = getEffectiveKeySignature(currentScore, ref.measureIndex)
         for (const pn of getEventNotes(event)) {
           playNote(
             pn.step,
             clef,
             event.duration,
             pn.accidental,
-            Number(tempo) || 120,
+            currentTempo,
             event.dots ?? 0,
             event.tuplet ?? false,
             {
@@ -474,7 +660,7 @@ export function ScoreSheet() {
         }
       }
     },
-    [activeScore, primarySelection, tempo],
+    [],
   )
 
   // Mutation helpers for palettes & shortcuts
@@ -534,49 +720,75 @@ export function ScoreSheet() {
   }, [activeScore.measures, primarySelection, selectedEvents, updateActiveScore])
 
   const handlePromptLyric = useCallback(() => {
-    if (!primarySelection) return
-    const text = window.prompt('Inserisci sillaba / testo cantato (es. "Al-"):')
-    if (text === null) return
-    const trimmed = text.trim()
-    mutateSelectedNotes((ev) => {
-      if (!trimmed) return { ...ev, lyrics: undefined }
-      const isBegin = trimmed.endsWith('-')
-      return {
-        ...ev,
-        lyrics: {
-          ...(ev.lyrics ?? {}),
-          1: {
-            text: isBegin ? trimmed.slice(0, -1) : trimmed,
-            syllabic: isBegin ? 'begin' : 'single',
-          },
-        },
-      }
+    if (!primarySelection) {
+      pushToast('Seleziona prima una nota sullo spartito per inserire il testo.', 'info')
+      return
+    }
+    setPromptDialog({
+      title: 'Testo cantato (Lirica)',
+      description: 'Inserisci una sillaba o parola. Aggiungi un trattino finale (es. "Al-") per legare la sillaba successiva.',
+      placeholder: 'es. Al- oppure Doce',
+      allowEmpty: true,
+      confirmLabel: 'Applica testo',
+      onConfirm: (raw) => {
+        const trimmed = raw.trim()
+        mutateSelectedNotes((ev) => {
+          if (!trimmed) return { ...ev, lyrics: undefined }
+          const isBegin = trimmed.endsWith('-')
+          return {
+            ...ev,
+            lyrics: {
+              ...(ev.lyrics ?? {}),
+              1: {
+                text: isBegin ? trimmed.slice(0, -1) : trimmed,
+                syllabic: isBegin ? 'begin' : 'single',
+              },
+            },
+          }
+        })
+      },
     })
-  }, [mutateSelectedNotes, primarySelection])
+  }, [mutateSelectedNotes, primarySelection, pushToast])
 
   const handlePromptChordSymbol = useCallback(() => {
-    const text = window.prompt('Inserisci sigla accordale (es. Cmaj7, G7/B, Am):')
-    if (!text?.trim()) return
-    updateActiveScore((prev) => {
-      const mm = { ...(prev.measureMeta ?? {}) }
-      const curr = { ...(mm[activeMeasureIdx] ?? {}) }
-      const existing = curr.chordSymbols ?? []
-      curr.chordSymbols = [...existing, { beatOffset: 0, text: text.trim() }]
-      mm[activeMeasureIdx] = curr
-      return { ...prev, measureMeta: mm }
+    setPromptDialog({
+      title: 'Sigla accordale',
+      description: `Verrà inserita nella battuta ${activeMeasureIdx + 1}.`,
+      placeholder: 'es. Cmaj7, G7/B, Am',
+      confirmLabel: 'Aggiungi accordo',
+      onConfirm: (raw) => {
+        const trimmed = raw.trim()
+        if (!trimmed) return
+        updateActiveScore((prev) => {
+          const mm = { ...(prev.measureMeta ?? {}) }
+          const curr = { ...(mm[activeMeasureIdx] ?? {}) }
+          const existing = curr.chordSymbols ?? []
+          curr.chordSymbols = [...existing, { beatOffset: 0, text: trimmed }]
+          mm[activeMeasureIdx] = curr
+          return { ...prev, measureMeta: mm }
+        })
+      },
     })
   }, [activeMeasureIdx, updateActiveScore])
 
   const handlePromptExpression = useCallback(() => {
-    const text = window.prompt('Testo espressivo / tecnico (es. dolce, pizz., arco):')
-    if (!text?.trim()) return
-    updateActiveScore((prev) => {
-      const smm = { ...(prev.staffMeasureMeta ?? {}) }
-      const k = measureKey(activeVoiceId, activeMeasureIdx)
-      const curr = { ...(smm[k] ?? {}) }
-      curr.expressionTexts = [...(curr.expressionTexts ?? []), { beatOffset: 0, text: text.trim() }]
-      smm[k] = curr
-      return { ...prev, staffMeasureMeta: smm }
+    setPromptDialog({
+      title: 'Testo espressivo o tecnico',
+      description: `Verrà inserito nella battuta ${activeMeasureIdx + 1} per la voce attiva.`,
+      placeholder: 'es. dolce, pizz., arco, espressivo',
+      confirmLabel: 'Aggiungi indicazione',
+      onConfirm: (raw) => {
+        const trimmed = raw.trim()
+        if (!trimmed) return
+        updateActiveScore((prev) => {
+          const smm = { ...(prev.staffMeasureMeta ?? {}) }
+          const k = measureKey(activeVoiceId, activeMeasureIdx)
+          const curr = { ...(smm[k] ?? {}) }
+          curr.expressionTexts = [...(curr.expressionTexts ?? []), { beatOffset: 0, text: trimmed }]
+          smm[k] = curr
+          return { ...prev, staffMeasureMeta: smm }
+        })
+      },
     })
   }, [activeMeasureIdx, activeVoiceId, updateActiveScore])
 
@@ -603,26 +815,26 @@ export function ScoreSheet() {
         countIn,
         loop,
         onMeasureChange: (mIdx) => setPlayingMeasureIndex(mIdx),
-        onPlayheadChange: (pos) => setPlayhead(pos),
+        onPlayheadChange: (pos) => emitPlayhead(pos),
         onEnded: () => {
           setIsPlaying(false)
           setPlayingMeasureIndex(null)
-          setPlayhead(null)
+          emitPlayhead(null)
         },
       })
       setIsPlaying(res.started)
       return res
     },
-    [countIn, loop, metronome, primarySelection?.measureIndex],
+    [countIn, emitPlayhead, loop, metronome, primarySelection?.measureIndex],
   )
 
   const handleStopPlayback = useCallback(() => {
     const stopped = stopScorePlayback()
     setIsPlaying(false)
     setPlayingMeasureIndex(null)
-    setPlayhead(null)
+    emitPlayhead(null)
     return { stopped }
-  }, [])
+  }, [emitPlayhead])
 
   // Web MIDI connect / disconnect
   const handleToggleMidi = useCallback(async () => {
@@ -645,7 +857,6 @@ export function ScoreSheet() {
           for (const m of midiNotes) {
             playMidiPreview(m, targetVoice.instrumentProgram ?? 0, velocity)
           }
-          const key = measureKey(targetVoice.id, activeMeasureIdx, activeLayer)
           const id = `midi-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
           const pNotes: PitchNote[] = midiNotes.map((m, idx) => {
             const p = midiToStaffPitch(m, clef, ks)
@@ -661,12 +872,21 @@ export function ScoreSheet() {
             dots: inputDots,
             tuplet: inputTuplet ?? undefined,
           })
-          updateActiveScore((prev) => ({
-            ...prev,
-            measures: { ...prev.measures, [key]: [...(prev.measures[key] ?? []), ev] },
-          }))
+          const currentScore = activeScoreRef.current
+          const inserted = insertEventIntoScore(currentScore, targetVoice.id, activeMeasureIdx, activeLayer, ev)
+          updateActiveScore((prev) =>
+            prev === currentScore
+              ? inserted.snapshot
+              : insertEventIntoScore(prev, targetVoice.id, activeMeasureIdx, activeLayer, ev).snapshot,
+          )
           setSelectedEvents([
-            { key, eventId: id, voiceId: targetVoice.id, measureIndex: activeMeasureIdx, layer: activeLayer },
+            {
+              key: inserted.key,
+              eventId: inserted.eventId,
+              voiceId: targetVoice.id,
+              measureIndex: inserted.measureIndex,
+              layer: activeLayer,
+            },
           ])
         },
         (devs) => setMidiDevices(devs),
@@ -720,20 +940,32 @@ export function ScoreSheet() {
       }
       if (mod && key === 'v' && clipboard.length > 0) {
         e.preventDefault()
-        const k = primarySelection?.key ?? measureKey(activeVoiceId, activeMeasureIdx, activeLayer)
-        updateActiveScore((prev) => ({
-          ...prev,
-          measures: {
-            ...prev.measures,
-            [k]: [
-              ...(prev.measures[k] ?? []),
-              ...clipboard.map((ev, i) => ({
-                ...structuredClone(ev),
-                id: `paste-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 5)}`,
-              })),
-            ],
-          },
+        const targetVoiceId = primarySelection?.voiceId ?? activeVoiceId
+        const startMeasure = primarySelection?.measureIndex ?? activeMeasureIdx
+        const targetLayer = primarySelection?.layer ?? activeLayer
+        const clones = clipboard.map((ev, i) => ({
+          ...structuredClone(ev),
+          id: `paste-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 5)}`,
         }))
+        let lastSel: SelectedEventRef | null = null
+        updateActiveScore((prev) => {
+          let snap = prev
+          let curM = startMeasure
+          for (const ev of clones) {
+            const res = insertEventIntoScore(snap, targetVoiceId, curM, targetLayer, ev)
+            snap = res.snapshot
+            curM = res.measureIndex
+            lastSel = {
+              key: res.key,
+              eventId: res.eventId,
+              voiceId: targetVoiceId,
+              measureIndex: res.measureIndex,
+              layer: targetLayer,
+            }
+          }
+          return snap
+        })
+        if (lastSel) setSelectedEvents([lastSel])
         return
       }
       if (mod && key === 'k') {
@@ -866,38 +1098,37 @@ export function ScoreSheet() {
     voices,
   ])
 
-  // Wheel pan & zoom
+  // Wheel pan & zoom (ref-driven, 0 React re-renders during pan)
   useEffect(() => {
     const el = viewportRef.current
     if (!el) return
     const handleWheel = (e: WheelEvent) => {
       e.preventDefault()
+      const prev = cameraRef.current
       if (e.shiftKey || (Math.abs(e.deltaX) > Math.abs(e.deltaY) && !e.ctrlKey)) {
         const dx = e.shiftKey && e.deltaX === 0 ? e.deltaY : e.deltaX
-        setCamera((prev) => ({
+        setCameraImperative({
           ...prev,
           x: prev.x - dx,
           y: prev.y - (e.shiftKey ? 0 : e.deltaY),
-        }))
+        })
         return
       }
       const rect = el.getBoundingClientRect()
       const cursorX = e.clientX - rect.left
       const cursorY = e.clientY - rect.top
       const zoomFactor = Math.exp(-e.deltaY * (e.ctrlKey ? 0.008 : 0.0014))
-      setCamera((prev) => {
-        const nextZoom = Math.min(8, Math.max(0.08, prev.zoom * zoomFactor))
-        const scale = nextZoom / prev.zoom
-        return {
-          zoom: nextZoom,
-          x: cursorX - (cursorX - prev.x) * scale,
-          y: cursorY - (cursorY - prev.y) * scale,
-        }
+      const nextZoom = Math.min(8, Math.max(0.08, prev.zoom * zoomFactor))
+      const scale = nextZoom / prev.zoom
+      setCameraImperative({
+        zoom: nextZoom,
+        x: cursorX - (cursorX - prev.x) * scale,
+        y: cursorY - (cursorY - prev.y) * scale,
       })
     }
     el.addEventListener('wheel', handleWheel, { passive: false })
     return () => el.removeEventListener('wheel', handleWheel)
-  }, [])
+  }, [setCameraImperative])
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement
@@ -910,8 +1141,8 @@ export function ScoreSheet() {
       pointerId: e.pointerId,
       startX: e.clientX,
       startY: e.clientY,
-      originX: camera.x,
-      originY: camera.y,
+      originX: cameraRef.current.x,
+      originY: cameraRef.current.y,
     }
     setIsPanning(true)
   }
@@ -919,11 +1150,11 @@ export function ScoreSheet() {
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current
     if (!drag || drag.pointerId !== e.pointerId) return
-    setCamera((prev) => ({
-      ...prev,
+    setCameraImperative({
+      zoom: cameraRef.current.zoom,
       x: drag.originX + (e.clientX - drag.startX),
       y: drag.originY + (e.clientY - drag.startY),
-    }))
+    })
   }
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -940,15 +1171,17 @@ export function ScoreSheet() {
     const rect = viewportRef.current?.getBoundingClientRect()
     const cx = rect ? rect.width / 2 : window.innerWidth / 2
     const cy = rect ? rect.height / 2 : window.innerHeight / 2
-    setCamera((prev) => {
-      const nextZoom = Math.min(8, Math.max(0.08, prev.zoom * factor))
-      const scale = nextZoom / prev.zoom
-      return {
+    const prev = cameraRef.current
+    const nextZoom = Math.min(8, Math.max(0.08, prev.zoom * factor))
+    const scale = nextZoom / prev.zoom
+    setCameraImperative(
+      {
         zoom: nextZoom,
         x: cx - (cx - prev.x) * scale,
         y: cy - (cy - prev.y) * scale,
-      }
-    })
+      },
+      true,
+    )
   }
 
   // Voice operations
@@ -1029,7 +1262,7 @@ export function ScoreSheet() {
     }))
   }
 
-  // File Import / Export handlers
+  // File Import / Export handlers (dynamic imports keep heavy parsers out of startup bundle)
   const handleFileImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     e.target.value = ''
@@ -1040,19 +1273,27 @@ export function ScoreSheet() {
       if (nameLower.endsWith('.json')) {
         loaded = deserializeScoreJson(await file.text())
       } else if (nameLower.endsWith('.xml') || nameLower.endsWith('.musicxml')) {
-        loaded = importFromMusicXml(await file.text())
+        const [{ importFromMusicXml }, text] = await Promise.all([
+          import('../music/io/musicXml'),
+          file.text(),
+        ])
+        loaded = importFromMusicXml(text)
       } else if (nameLower.endsWith('.mid') || nameLower.endsWith('.midi')) {
-        const buf = new Uint8Array(await file.arrayBuffer())
-        loaded = importFromMidiBytes(buf, file.name)
+        const [{ importFromMidiBytes }, arrayBuf] = await Promise.all([
+          import('../music/io/midiFile'),
+          file.arrayBuffer(),
+        ])
+        loaded = importFromMidiBytes(new Uint8Array(arrayBuf), file.name)
       } else {
-        window.alert('Formato non supportato. Usa .ms2.json, .musicxml, .xml o .mid.')
+        pushToast('Formato non supportato. Usa .ms2.json, .musicxml, .xml o .mid.', 'error')
         return
       }
       updateActiveScore(() => loaded)
       setSelectedEvents([])
       setFileMenuOpen(false)
+      pushToast(`Importato "${file.name}"`, 'success')
     } catch (err) {
-      window.alert(`Errore importazione: ${err instanceof Error ? err.message : String(err)}`)
+      pushToast(`Errore importazione: ${err instanceof Error ? err.message : String(err)}`, 'error')
     }
   }
 
@@ -1062,24 +1303,50 @@ export function ScoreSheet() {
     setExportingWav(true)
     setFileMenuOpen(false)
     try {
-      const audioBuf = await renderScoreToAudioBuffer(activeScore, 44100)
+      const [{ encodeAudioBufferToWav }, audioBuf] = await Promise.all([
+        import('../music/io/wavExport'),
+        renderScoreToAudioBuffer(activeScore, 44100),
+      ])
       const wavAb = encodeAudioBufferToWav(audioBuf)
       downloadBlob(new Blob([wavAb], { type: 'audio/wav' }), `${safeSlug}.wav`)
+      pushToast(`Audio esportato: ${safeSlug}.wav`, 'success')
     } catch (err) {
-      window.alert(`Errore export WAV: ${err instanceof Error ? err.message : String(err)}`)
+      pushToast(`Errore export WAV: ${err instanceof Error ? err.message : String(err)}`, 'error')
     } finally {
       setExportingWav(false)
     }
   }
 
+  const handleExportMusicXml = async () => {
+    setFileMenuOpen(false)
+    const { exportToMusicXml } = await import('../music/io/musicXml')
+    downloadBlob(
+      new Blob([exportToMusicXml(activeScore)], { type: 'application/xml' }),
+      `${safeSlug}.musicxml`,
+    )
+    pushToast(`Esportato ${safeSlug}.musicxml`, 'success')
+  }
+
+  const handleExportMidi = async () => {
+    setFileMenuOpen(false)
+    const { exportToMidiBytes } = await import('../music/io/midiFile')
+    const bytes = exportToMidiBytes(activeScore)
+    downloadBlob(
+      new Blob([bytes.buffer as ArrayBuffer], { type: 'audio/midi' }),
+      `${safeSlug}.mid`,
+    )
+    pushToast(`Esportato ${safeSlug}.mid`, 'success')
+  }
+
   // AI Draft controls
   const handleConfirmDraft = useCallback(() => {
     if (!draftRef.current) return
-    const previousCommitted = cloneScoreSnapshot(committedRef.current)
-    const nextCommitted = cloneScoreSnapshot(draftRef.current)
+    const previousCommitted = committedRef.current
+    const nextCommitted = draftRef.current
     setUndoStack((prev) => [...prev.slice(-79), previousCommitted])
     setRedoStack([])
     committedRef.current = nextCommitted
+    activeScoreRef.current = nextCommitted
     setCommittedScore(nextCommitted)
     draftRef.current = null
     setAiDraft(null)
@@ -1090,22 +1357,24 @@ export function ScoreSheet() {
     stopScorePlayback()
     setIsPlaying(false)
     setPlayingMeasureIndex(null)
-    setPlayhead(null)
+    emitPlayhead(null)
     draftRef.current = null
+    activeScoreRef.current = committedRef.current
     setAiDraft(null)
     setViewingOriginal(false)
-  }, [])
+  }, [emitPlayhead])
 
   const scoreController = useMemo<ScoreController>(
     () => ({
-      getState: () => cloneScoreSnapshot(draftRef.current ?? committedRef.current),
+      getState: () => cloneSnapshot(draftRef.current ?? committedRef.current),
       mutateDraft: (updater) => {
-        const base = cloneScoreSnapshot(draftRef.current ?? committedRef.current)
-        const next = updater(base)
+        const base = cloneSnapshot(draftRef.current ?? committedRef.current)
+        const next = migrateScoreSnapshot(updater(base))
         draftRef.current = next
+        activeScoreRef.current = next
         setAiDraft(next)
         setViewingOriginal(false)
-        return cloneScoreSnapshot(next)
+        return cloneSnapshot(next)
       },
       playScore: (options) => handlePlayScore(options),
       stopPlayback: () => handleStopPlayback(),
@@ -1126,7 +1395,7 @@ export function ScoreSheet() {
 
   return (
     <section
-      className={`score-wrapper${sidebarOpen ? ' has-sidebar' : ''}`}
+      className={`score-wrapper${sidebarOpen ? ' has-sidebar' : ''}${aiOpen ? ' has-ai-drawer' : ''}`}
       aria-label="Spartito musicale"
     >
       <input
@@ -1148,109 +1417,123 @@ export function ScoreSheet() {
             aria-label="Attiva/disattiva pannello laterale"
             aria-pressed={sidebarOpen}
           >
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <rect x="2" y="2.5" width="12" height="11" rx="1.75" stroke="currentColor" strokeWidth="1.4" />
-              <line x1="6" y1="2.5" x2="6" y2="13.5" stroke="currentColor" strokeWidth="1.4" />
-            </svg>
+            <SidebarIcon size={16} />
           </button>
 
-          <div className="file-menu-wrap">
+          <div className="file-menu-wrap" ref={fileMenuWrapRef}>
             <button
               type="button"
-              className={`studio-btn${fileMenuOpen ? ' is-active' : ''}`}
+              className={`studio-btn is-pill${fileMenuOpen ? ' is-active' : ''}`}
               onClick={() => setFileMenuOpen((v) => !v)}
+              aria-expanded={fileMenuOpen}
+              aria-haspopup="menu"
             >
-              File ▾
+              <FolderIcon size={14} />
+              <span>File</span>
+              <ChevronDownIcon size={13} className={`file-chevron${fileMenuOpen ? ' is-open' : ''}`} />
             </button>
             {fileMenuOpen && (
               <div className="file-dropdown" role="menu">
                 <button
                   type="button"
+                  role="menuitem"
                   onClick={() => {
-                    updateActiveScore(() => cloneScoreSnapshot(INITIAL_SCORE))
+                    updateActiveScore(() => cloneSnapshot(INITIAL_SCORE))
                     setSelectedEvents([])
                     setFileMenuOpen(false)
+                    pushToast('Nuova partitura creata', 'info')
                   }}
                 >
-                  Nuova partitura
+                  <FileNewIcon size={15} />
+                  <span>Nuova partitura</span>
                 </button>
-                <button type="button" onClick={() => fileImportRef.current?.click()}>
-                  Apri / Importa (.ms2.json, MusicXML, MIDI)…
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => fileImportRef.current?.click()}
+                >
+                  <ImportIcon size={15} />
+                  <span>Apri / Importa (.ms2.json, MusicXML, MIDI)…</span>
                 </button>
                 <hr />
                 <button
                   type="button"
+                  role="menuitem"
                   onClick={() => {
                     downloadBlob(
                       new Blob([serializeScoreJson(activeScore)], { type: 'application/json' }),
                       `${safeSlug}.ms2.json`,
                     )
                     setFileMenuOpen(false)
+                    pushToast(`Salvato ${safeSlug}.ms2.json`, 'success')
                   }}
                 >
-                  Salva (.ms2.json)
+                  <SaveIcon size={15} />
+                  <span>Salva (.ms2.json)</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    downloadBlob(
-                      new Blob([exportToMusicXml(activeScore)], { type: 'application/xml' }),
-                      `${safeSlug}.musicxml`,
-                    )
-                    setFileMenuOpen(false)
-                  }}
+                  role="menuitem"
+                  onClick={() => void handleExportMusicXml()}
                 >
-                  Esporta MusicXML (.musicxml)
+                  <ExportIcon size={15} />
+                  <span>Esporta MusicXML (.musicxml)</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    const bytes = exportToMidiBytes(activeScore)
-                    downloadBlob(
-                      new Blob([bytes.buffer as ArrayBuffer], { type: 'audio/midi' }),
-                      `${safeSlug}.mid`,
-                    )
-                    setFileMenuOpen(false)
-                  }}
+                  role="menuitem"
+                  onClick={() => void handleExportMidi()}
                 >
-                  Esporta MIDI (.mid)
-                </button>
-                <button type="button" onClick={handleExportWav} disabled={exportingWav}>
-                  {exportingWav ? 'Rendering WAV…' : 'Esporta Audio (.wav)'}
+                  <ExportIcon size={15} />
+                  <span>Esporta MIDI (.mid)</span>
                 </button>
                 <button
                   type="button"
+                  role="menuitem"
+                  onClick={handleExportWav}
+                  disabled={exportingWav}
+                >
+                  <AudioWaveIcon size={15} />
+                  <span>{exportingWav ? 'Rendering WAV…' : 'Esporta Audio (.wav)'}</span>
+                </button>
+                <hr />
+                <button
+                  type="button"
+                  role="menuitem"
                   onClick={() => {
                     setFileMenuOpen(false)
                     window.print()
                   }}
                 >
-                  Stampa / Esporta PDF…
+                  <PrintIcon size={15} />
+                  <span>Stampa / Esporta PDF…</span>
                 </button>
               </div>
             )}
           </div>
 
-          <button
-            type="button"
-            className="studio-icon-btn"
-            onClick={handleUndo}
-            disabled={undoStack.length === 0}
-            title="Annulla (Ctrl+Z)"
-            aria-label="Annulla"
-          >
-            ↶
-          </button>
-          <button
-            type="button"
-            className="studio-icon-btn"
-            onClick={handleRedo}
-            disabled={redoStack.length === 0}
-            title="Ripristina (Ctrl+Y)"
-            aria-label="Ripristina"
-          >
-            ↷
-          </button>
+          <div className="topbar-history-pill">
+            <button
+              type="button"
+              className="studio-icon-btn"
+              onClick={handleUndo}
+              disabled={undoStack.length === 0}
+              title="Annulla (Ctrl+Z)"
+              aria-label="Annulla"
+            >
+              <UndoIcon size={15} />
+            </button>
+            <button
+              type="button"
+              className="studio-icon-btn"
+              onClick={handleRedo}
+              disabled={redoStack.length === 0}
+              title="Ripristina (Ctrl+Y)"
+              aria-label="Ripristina"
+            >
+              <RedoIcon size={15} />
+            </button>
+          </div>
 
           <input
             type="text"
@@ -1266,20 +1549,23 @@ export function ScoreSheet() {
           <div className="topbar-group">
             <button
               type="button"
-              className={`studio-btn playback-btn${isPlaying ? ' is-playing' : ''}`}
+              className={`studio-btn is-pill playback-btn${isPlaying ? ' is-playing' : ''}`}
               onClick={() => (isPlaying ? handleStopPlayback() : handlePlayScore())}
               title={isPlaying ? 'Ferma (Spazio)' : 'Riproduci (Spazio)'}
               aria-pressed={isPlaying}
             >
-              {isPlaying ? '■ Stop' : '▶ Play'}
+              {isPlaying ? <StopIcon size={12} /> : <PlayIcon size={13} />}
+              <span>{isPlaying ? 'Stop' : 'Play'}</span>
             </button>
             <button
               type="button"
-              className={`studio-btn${mixerOpen ? ' is-active' : ''}`}
+              className={`studio-btn is-pill${mixerOpen ? ' is-active' : ''}`}
               onClick={() => setMixerOpen((v) => !v)}
               title="Apri Mixer, Strumenti GM, Metronomo e MIDI"
+              aria-pressed={mixerOpen}
             >
-              Mixer
+              <MixerIcon size={14} />
+              <span>Mixer</span>
             </button>
           </div>
 
@@ -1288,18 +1574,19 @@ export function ScoreSheet() {
           <div className="topbar-group">
             <button
               type="button"
-              className="studio-btn"
+              className="studio-btn is-pill"
               onClick={() =>
                 updateActiveScore((prev) => ({ ...prev, pageCount: prev.pageCount + 1 }))
               }
               title="Aggiungi pagina"
             >
-              + Pagina
+              <PagePlusIcon size={14} />
+              <span>Pagina</span>
             </button>
             {pageCount > 1 && (
               <button
                 type="button"
-                className="studio-btn"
+                className="studio-icon-btn"
                 onClick={() =>
                   updateActiveScore((prev) => ({
                     ...prev,
@@ -1307,8 +1594,9 @@ export function ScoreSheet() {
                   }))
                 }
                 title="Rimuovi ultima pagina"
+                aria-label="Rimuovi ultima pagina"
               >
-                − Pagina
+                <PageMinusIcon size={15} />
               </button>
             )}
           </div>
@@ -1322,15 +1610,15 @@ export function ScoreSheet() {
               onClick={() => handleZoomStep(0.8)}
               aria-label="Rimpicciolisci"
             >
-              −
+              <MinusIcon size={13} />
             </button>
             <button
               type="button"
               className="zoom-readout"
-              onClick={() => setCamera(getCenteredView(sidebarOpen))}
+              onClick={() => setCameraImperative(getCenteredView(sidebarOpen), true)}
               title="Adatta pagina"
             >
-              {Math.round(camera.zoom * 100)}%
+              {zoomPercent}%
             </button>
             <button
               type="button"
@@ -1338,7 +1626,7 @@ export function ScoreSheet() {
               onClick={() => handleZoomStep(1.25)}
               aria-label="Ingrandisci"
             >
-              +
+              <PlusIcon size={13} />
             </button>
           </div>
 
@@ -1346,12 +1634,17 @@ export function ScoreSheet() {
 
           <button
             type="button"
-            className={`studio-btn ai-toggle-btn${aiOpen ? ' is-active' : ''}`}
-            onClick={() => setAiOpen((v) => !v)}
+            className={`studio-btn is-pill ai-toggle-btn${aiOpen ? ' is-active' : ''}`}
+            onMouseEnter={() => void import('./AiDrawer')}
+            onClick={() => {
+              setAiEverOpened(true)
+              setAiOpen((v) => !v)
+            }}
             title="Apri assistente AI"
             aria-pressed={aiOpen}
           >
-            ✦ AI
+            <SparklesIcon size={14} />
+            <span>AI</span>
           </button>
         </div>
       </header>
@@ -1361,12 +1654,13 @@ export function ScoreSheet() {
         <div className="notebar-controls">
           <button
             type="button"
-            className={`studio-btn note-mode-btn${noteInputMode ? ' is-active' : ''}`}
+            className={`studio-btn is-pill note-mode-btn${noteInputMode ? ' is-active' : ''}`}
             onClick={() => setNoteInputMode((v) => !v)}
             title="Inserimento note (N) · Shift+Click o Shift+A..G per accordi"
             aria-pressed={noteInputMode}
           >
-            ✎ Note
+            <NoteInputIcon size={14} />
+            <span>Note</span>
           </button>
 
           <span className="palette-divider" aria-hidden="true" />
@@ -1385,9 +1679,10 @@ export function ScoreSheet() {
                     setNoteInputMode(true)
                   }}
                   title={`${meta.label} (${meta.shortcut})`}
+                  aria-label={`${meta.label}${inputRest ? ' (pausa)' : ''}`}
                   aria-pressed={isSelected}
                 >
-                  {inputRest ? meta.restGlyph : PALETTE_GLYPH[dur]}
+                  <NoteDurationIcon duration={dur} rest={inputRest} size={21} />
                 </button>
               )
             })}
@@ -1400,10 +1695,11 @@ export function ScoreSheet() {
               setInputRest((v) => !v)
               setNoteInputMode(true)
             }}
-            title="Pausa (0)"
+            title="Modalità Pausa (0)"
+            aria-label="Modalità Pausa"
             aria-pressed={inputRest}
           >
-            {SMUFL.restQuarter}
+            <NoteDurationIcon duration="quarter" rest size={19} />
           </button>
 
           <span className="palette-divider" aria-hidden="true" />
@@ -1411,26 +1707,29 @@ export function ScoreSheet() {
           <div className="tool-strip" aria-label="Punti e gruppi irregolari">
             <button
               type="button"
-              className={`music-btn is-dot${inputDots === 1 ? ' is-active' : ''}`}
+              className={`music-btn${inputDots === 1 ? ' is-active' : ''}`}
               onClick={() => {
                 setInputDots((prev) => (prev === 1 ? 0 : 1))
                 setNoteInputMode(true)
               }}
               title="Punto di valore (.)"
+              aria-label="Punto di valore"
+              aria-pressed={inputDots === 1}
             >
-              {SMUFL.augmentationDot}
+              <AugmentationDotIcon count={1} size={18} />
             </button>
             <button
               type="button"
-              className={`music-btn is-dot is-double-dot${inputDots === 2 ? ' is-active' : ''}`}
+              className={`music-btn${inputDots === 2 ? ' is-active' : ''}`}
               onClick={() => {
                 setInputDots((prev) => (prev === 2 ? 0 : 2))
                 setNoteInputMode(true)
               }}
               title="Doppio punto di valore"
+              aria-label="Doppio punto di valore"
+              aria-pressed={inputDots === 2}
             >
-              <span>{SMUFL.augmentationDot}</span>
-              <span>{SMUFL.augmentationDot}</span>
+              <AugmentationDotIcon count={2} size={18} />
             </button>
             {([
               { actual: 3, normal: 2 },
@@ -1451,6 +1750,7 @@ export function ScoreSheet() {
                     setNoteInputMode(true)
                   }}
                   title={`Gruppo irregolare ${tup.actual}:${tup.normal}`}
+                  aria-pressed={active}
                 >
                   {tup.actual}
                 </button>
@@ -1475,9 +1775,10 @@ export function ScoreSheet() {
                     setNoteInputMode(true)
                   }}
                   title={meta.label}
+                  aria-label={meta.label}
                   aria-pressed={isSelected}
                 >
-                  {meta.glyph}
+                  <AccidentalIcon accidental={acc} size={18} />
                 </button>
               )
             })}
@@ -1493,6 +1794,7 @@ export function ScoreSheet() {
                 className={`layer-btn is-l${l}${activeLayer === l ? ' is-active' : ''}`}
                 onClick={() => setActiveLayer(l)}
                 title={`Layer / Voce ${l} (Ctrl+${l})`}
+                aria-pressed={activeLayer === l}
               >
                 V{l}
               </button>
@@ -1504,79 +1806,96 @@ export function ScoreSheet() {
               <span className="palette-divider" aria-hidden="true" />
               <button
                 type="button"
-                className="studio-btn danger"
+                className="studio-btn is-pill danger"
                 onClick={handleDeleteSelected}
                 title="Elimina selezione (Canc)"
               >
-                Elimina ({selectedEvents.length})
+                <TrashIcon size={13} />
+                <span>Elimina ({selectedEvents.length})</span>
               </button>
             </>
           )}
-        </div>
-
-        <div className={`notebar-status${noteInputMode ? ' is-active' : ''}`}>
-          <span className="status-dot" aria-hidden="true" />
-          {noteInputMode
-            ? `Inserimento V${activeLayer} · Shift+Click = accordo · A–G tastiera`
-            : 'Premi N per scrivere · Spazio = Play'}
         </div>
       </div>
 
       {/* Collapsible left voices + musical palettes sidebar */}
       {sidebarOpen && (
         <aside className="studio-sidebar" aria-label="Pannello voci e tavolozze">
-          <div className="sidebar-header">
-            <span className="sidebar-title">Voci</span>
-            <div className="sidebar-header-actions">
-              <button
-                type="button"
-                className="sidebar-add-btn"
-                onClick={handleAddPianoGrandStaff}
-                title="Aggiungi Pianoforte (Grand Staff)"
-              >
-                + Piano
-              </button>
-              <button
-                type="button"
-                className="sidebar-add-btn"
-                onClick={handleAddVoice}
-                title="Aggiungi voce"
-              >
-                + Voce
-              </button>
-            </div>
-          </div>
-
-          <div className="voices-list" aria-label="Elenco voci">
-            {voices.map((voice) => (
-              <div key={voice.id} className="voice-row">
+          <div className="voices-section">
+            <div className="sidebar-header">
+              <span className="sidebar-title">Voci</span>
+              <div className="sidebar-header-actions">
                 <button
                   type="button"
-                  className={`voice-clef-toggle${voice.clef === 'treble8vb' ? ' is-8vb' : ''}`}
-                  onClick={() => handleToggleClef(voice.id)}
-                  title={`${CLEF_META[voice.clef].label} (clicca per cambiare)`}
+                  className="sidebar-add-btn"
+                  onClick={handleAddPianoGrandStaff}
+                  title="Aggiungi Pianoforte (Grand Staff)"
                 >
-                  {CLEF_META[voice.clef].glyph}
+                  + Piano
                 </button>
-                <input
-                  type="text"
-                  className="voice-name-input"
-                  value={voice.name}
-                  onChange={(e) => handleUpdateVoice(voice.id, { name: e.target.value })}
-                  aria-label="Nome voce"
-                />
-                {voices.length > 1 && (
-                  <button
-                    type="button"
-                    className="voice-remove"
-                    onClick={() => handleRemoveVoice(voice.id)}
-                    title="Rimuovi voce"
-                  >
-                    ×
-                  </button>
-                )}
+                <button
+                  type="button"
+                  className="sidebar-add-btn"
+                  onClick={handleAddVoice}
+                  title="Aggiungi voce"
+                >
+                  + Voce
+                </button>
               </div>
-            ))}
+            </div>
+
+            <div className="voices-list" aria-label="Elenco voci">
+              {voices.map((voice, idx) => {
+                const isActive = voice.id === activeVoiceId
+                return (
+                  <div
+                    key={voice.id}
+                    className={`voice-row${isActive ? ' is-active' : ''}`}
+                    onClick={() => setFocusedVoiceId(voice.id)}
+                  >
+                    <button
+                      type="button"
+                      className={`voice-clef-toggle${voice.clef === 'treble8vb' ? ' is-8vb' : ''}`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        handleToggleClef(voice.id)
+                      }}
+                      title={`${CLEF_META[voice.clef].label} (clicca per cambiare)`}
+                    >
+                      <span>{CLEF_META[voice.clef].glyph}</span>
+                    </button>
+                    <input
+                      type="text"
+                      className="voice-name-input"
+                      value={voice.name}
+                      placeholder={`Voce ${idx + 1}`}
+                      onFocus={() => setFocusedVoiceId(voice.id)}
+                      onChange={(e) => handleUpdateVoice(voice.id, { name: e.target.value })}
+                      aria-label="Nome voce"
+                    />
+                    {(voice.muted || voice.solo) && (
+                      <span className={`voice-state-pill${voice.muted ? ' is-muted' : ' is-solo'}`}>
+                        {voice.muted ? 'M' : 'S'}
+                      </span>
+                    )}
+                    {voices.length > 1 && (
+                      <button
+                        type="button"
+                        className="voice-remove"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          handleRemoveVoice(voice.id)
+                        }}
+                        title="Rimuovi voce"
+                        aria-label="Rimuovi voce"
+                      >
+                        <CloseIcon size={12} />
+                      </button>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
           </div>
 
           <MusicPalettes
@@ -1754,22 +2073,26 @@ export function ScoreSheet() {
         </aside>
       )}
 
-      <MixerPanel
-        open={mixerOpen}
-        onClose={() => setMixerOpen(false)}
-        voices={voices}
-        onUpdateVoice={handleUpdateVoice}
-        metronome={metronome}
-        onToggleMetronome={() => setMetronome((v) => !v)}
-        countIn={countIn}
-        onToggleCountIn={() => setCountIn((v) => !v)}
-        loop={loop}
-        onToggleLoop={() => setLoop((v) => !v)}
-        midiSupported={WebMidiManager.isSupported()}
-        midiConnected={midiConnected}
-        midiDevices={midiDevices}
-        onToggleMidi={handleToggleMidi}
-      />
+      {mixerOpen && (
+        <Suspense fallback={null}>
+          <MixerPanel
+            open={mixerOpen}
+            onClose={() => setMixerOpen(false)}
+            voices={voices}
+            onUpdateVoice={handleUpdateVoice}
+            metronome={metronome}
+            onToggleMetronome={() => setMetronome((v) => !v)}
+            countIn={countIn}
+            onToggleCountIn={() => setCountIn((v) => !v)}
+            loop={loop}
+            onToggleLoop={() => setLoop((v) => !v)}
+            midiSupported={WebMidiManager.isSupported()}
+            midiConnected={midiConnected}
+            midiDevices={midiDevices}
+            onToggleMidi={handleToggleMidi}
+          />
+        </Suspense>
+      )}
 
       {aiDraft && (
         <div className="ai-draft-bar" role="status" aria-live="polite">
@@ -1819,12 +2142,7 @@ export function ScoreSheet() {
           }
         }}
       >
-        <div
-          className="canvas-stage"
-          style={{
-            transform: `translate3d(${camera.x}px, ${camera.y}px, 0) scale(${camera.zoom})`,
-          }}
-        >
+        <div ref={stageRef} className="canvas-stage">
           <div className="score-pages">
             {Array.from({ length: pageCount }).map((_, pageIndex) => {
               const isFirstPage = pageIndex === 0
@@ -1872,6 +2190,16 @@ export function ScoreSheet() {
                     {Array.from({ length: perPage }).map((__, sOffset) => {
                       const globalSystemIndex = pageIndex * perPage + sOffset
                       const isVeryFirst = globalSystemIndex === 0
+                      const sysFirstM = globalSystemIndex * MEASURE_COUNT
+                      const sysLastM = sysFirstM + MEASURE_COUNT - 1
+                      const sysPlayingMeasure =
+                        playingMeasureIndex !== null &&
+                        playingMeasureIndex >= sysFirstM &&
+                        playingMeasureIndex <= sysLastM
+                          ? playingMeasureIndex
+                          : null
+                      const sysSelectedEvents =
+                        selectedEventsBySystem.get(globalSystemIndex) ?? EMPTY_SELECTED_EVENTS
                       return (
                         <StaffSystem
                           key={globalSystemIndex}
@@ -1889,9 +2217,9 @@ export function ScoreSheet() {
                           inputDots={inputDots}
                           inputTuplet={inputTuplet}
                           activeAccidental={activeAccidental}
-                          selectedEvents={selectedEvents}
-                          playingMeasureIndex={playingMeasureIndex}
-                          playhead={playhead}
+                          selectedEvents={sysSelectedEvents}
+                          playingMeasureIndex={sysPlayingMeasure}
+                          playheadBus={playheadBus}
                           onSelectEvent={handleSelectEvent}
                           onInsertEvent={handleInsertEvent}
                         />
@@ -1909,18 +2237,48 @@ export function ScoreSheet() {
         </div>
       </div>
 
-      <AiDrawer
-        open={aiOpen}
-        onClose={() => setAiOpen(false)}
-        scoreController={scoreController}
-        hasDraft={aiDraft !== null}
-        viewingOriginal={viewingOriginal}
-        onToggleViewingOriginal={() => setViewingOriginal((v) => !v)}
-        onConfirmDraft={handleConfirmDraft}
-        onDiscardDraft={handleDiscardDraft}
-        canUndoAi={undoStack.length > 0}
-        onUndoAi={handleUndo}
+      {(aiEverOpened || aiOpen) && (
+        <Suspense fallback={null}>
+          <AiDrawer
+            open={aiOpen}
+            onClose={() => setAiOpen(false)}
+            scoreController={scoreController}
+            hasDraft={aiDraft !== null}
+            viewingOriginal={viewingOriginal}
+            onToggleViewingOriginal={() => setViewingOriginal((v) => !v)}
+            onConfirmDraft={handleConfirmDraft}
+            onDiscardDraft={handleDiscardDraft}
+            canUndoAi={undoStack.length > 0}
+            onUndoAi={handleUndo}
+          />
+        </Suspense>
+      )}
+
+      {/* Floating bottom status pill */}
+      <div
+        className={`studio-status-pill${noteInputMode ? ' is-input-mode' : ''}`}
+        aria-live="polite"
+      >
+        <span className="status-dot" aria-hidden="true" />
+        <span className="status-main">
+          {noteInputMode
+            ? `Inserimento V${activeLayer} · Battuta ${activeMeasureIdx + 1}`
+            : `Selezione · Battuta ${activeMeasureIdx + 1}`}
+        </span>
+        <span className="status-sep" aria-hidden="true">·</span>
+        <span className="status-hint">
+          {noteInputMode
+            ? 'Shift+Click accordo · A–G note · Esc esci'
+            : 'N scrivi · Spazio Play'}
+        </span>
+      </div>
+
+      <StudioPromptModal
+        request={promptDialog}
+        onClose={() => setPromptDialog(null)}
       />
+
+      <StudioToastStack toasts={toasts} onDismiss={dismissToast} />
     </section>
   )
 }

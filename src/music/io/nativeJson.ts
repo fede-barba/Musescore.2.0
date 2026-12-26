@@ -2,9 +2,9 @@ import { migrateScoreSnapshot, type ScoreSnapshot } from '../types'
 
 const AUTOSAVE_KEY = 'musescore2:autosave:v2'
 
-export function serializeScoreJson(snapshot: ScoreSnapshot): string {
+export function serializeScoreJson(snapshot: ScoreSnapshot, pretty = true): string {
   const normalized = migrateScoreSnapshot(snapshot)
-  return JSON.stringify(normalized, null, 2)
+  return pretty ? JSON.stringify(normalized, null, 2) : JSON.stringify(normalized)
 }
 
 export function deserializeScoreJson(raw: string): ScoreSnapshot {
@@ -18,7 +18,9 @@ export function deserializeScoreJson(raw: string): ScoreSnapshot {
 export function saveAutosave(snapshot: ScoreSnapshot): void {
   try {
     if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(AUTOSAVE_KEY, serializeScoreJson(snapshot))
+      // Live in-memory snapshots are already normalized; store compact JSON to minimize
+      // main-thread serialization time and localStorage footprint.
+      localStorage.setItem(AUTOSAVE_KEY, JSON.stringify(snapshot))
     }
   } catch {
     // Ignore storage quota errors

@@ -7,6 +7,7 @@ import {
   DURATION_ORDER,
   MAX_STEP,
   MIN_STEP,
+  computeTotalMeasures,
   getEventBeats,
   getEventNotes,
   measureKey,
@@ -18,6 +19,7 @@ import {
   type LayerIndex,
   type NoteScoreEvent,
   type PitchNote,
+  type RestScoreEvent,
   type ScoreEvent,
   type ScoreSnapshot,
   type TimeSignature,
@@ -73,22 +75,28 @@ export const KEY_SIGNATURE_LABELS: Record<KeySignature, string> = {
   [7]: 'Do♯ magg. / La♯ min. (7♯)',
 }
 
+/** Precomputed immutable alteration tables for all 15 key signatures (-7..+7) */
+const KEY_SIG_ALTER_CACHE: Record<number, readonly number[]> = (() => {
+  const table: Record<number, readonly number[]> = {}
+  for (let fifths = -7; fifths <= 7; fifths++) {
+    const alters = [0, 0, 0, 0, 0, 0, 0]
+    if (fifths > 0) {
+      for (let i = 0; i < fifths; i++) alters[SHARP_ORDER[i]] = 1
+    } else if (fifths < 0) {
+      for (let i = 0; i < -fifths; i++) alters[FLAT_ORDER[i]] = -1
+    }
+    table[fifths] = alters
+  }
+  return table
+})()
+
 /**
  * Returns a map from diatonic degree (0=C .. 6=B) to semitone alteration (-1, 0, +1)
  * implied by the given key signature.
  */
-export function getKeySignatureAlterMap(fifths: KeySignature): number[] {
-  const alters = [0, 0, 0, 0, 0, 0, 0]
-  if (fifths > 0) {
-    for (let i = 0; i < Math.min(7, fifths); i++) {
-      alters[SHARP_ORDER[i]] = 1
-    }
-  } else if (fifths < 0) {
-    for (let i = 0; i < Math.min(7, -fifths); i++) {
-      alters[FLAT_ORDER[i]] = -1
-    }
-  }
-  return alters
+export function getKeySignatureAlterMap(fifths: KeySignature): readonly number[] {
+  const clamped = Math.max(-7, Math.min(7, fifths | 0))
+  return KEY_SIG_ALTER_CACHE[clamped]
 }
 
 /**
@@ -339,9 +347,15 @@ export function getEffectiveTimeSignature(
   let active = snapshot.timeSignature ?? DEFAULT_TIME_SIGNATURE
   const meta = snapshot.measureMeta
   if (!meta) return active
-  for (let m = 0; m <= measureIndex; m++) {
-    const ts = meta[m]?.timeSignature
-    if (ts) active = ts
+  let bestM = -1
+  for (const k in meta) {
+    const ts = meta[k]?.timeSignature
+    if (!ts) continue
+    const m = Number(k)
+    if (m <= measureIndex && m > bestM) {
+      bestM = m
+      active = ts
+    }
   }
   return active
 }
@@ -353,9 +367,15 @@ export function getEffectiveKeySignature(
   let active = snapshot.keySignature ?? DEFAULT_KEY_SIGNATURE
   const meta = snapshot.measureMeta
   if (!meta) return active
-  for (let m = 0; m <= measureIndex; m++) {
-    const ks = meta[m]?.keySignature
-    if (ks !== undefined) active = ks
+  let bestM = -1
+  for (const k in meta) {
+    const ks = meta[k]?.keySignature
+    if (ks === undefined) continue
+    const m = Number(k)
+    if (m <= measureIndex && m > bestM) {
+      bestM = m
+      active = ks
+    }
   }
   return active
 }
@@ -369,9 +389,17 @@ export function getEffectiveClef(
   let active: ClefType = voice?.clef ?? 'treble'
   const smm = snapshot.staffMeasureMeta
   if (!smm) return active
-  for (let m = 0; m <= measureIndex; m++) {
-    const ch = smm[measureKey(voiceId, m)]?.clefChange
-    if (ch) active = ch
+  const prefix = `${voiceId}:`
+  let bestM = -1
+  for (const k in smm) {
+    if (!k.startsWith(prefix)) continue
+    const ch = smm[k]?.clefChange
+    if (!ch) continue
+    const m = Number(k.slice(prefix.length))
+    if (m <= measureIndex && m > bestM) {
+      bestM = m
+      active = ch
+    }
   }
   return active
 }
@@ -498,4 +526,206 @@ export function getActiveLayersInMeasure(
     if (list && list.length > 0) layers.push(l)
   }
   return layers
+}
+
+const BEAT_EPS = 0.005
+
+function getLayerUsedBeats(
+  measures: Record<string, ScoreEvent[]>,
+  voiceId: string,
+  measureIndex: number,
+  layer: LayerIndex,
+): number {
+  const list = measures[measureKey(voiceId, measureIndex, layer)]
+  if (!list || list.length === 0) return 0
+  return list.reduce((sum, ev) => sum + getEventBeats(ev), 0)
+}
+
+function ensurePageCountForMeasure(
+  pageCount: number,
+  voiceCount: number,
+  measureIndex: number,
+): number {
+  let pages = Math.max(1, pageCount)
+  const voices = Math.max(1, voiceCount)
+  while (measureIndex >= computeTotalMeasures(pages, voices)) {
+    pages += 1
+  }
+  return pages
+}
+
+export interface InsertEventResult {
+  snapshot: ScoreSnapshot
+  measureIndex: number
+  eventId: string
+  key: string
+  advancedMeasure: boolean
+  splitAcrossBarline: boolean
+}
+
+/**
+ * Inserts a note or rest into a voice/layer while strictly enforcing each measure's beat capacity:
+ * - If the target measure is full, automatically advances to the next measure with available beats
+ *   (expanding `pageCount` when needed).
+ * - If the event exceeds the remaining beats in the target measure, splits it cleanly across
+ *   barlines (with ties for notes) without overflowing any measure.
+ * - Tuplets are never split across a barline; if they don't fit, they advance to the next measure.
+ */
+export function insertEventIntoScore(
+  snapshot: ScoreSnapshot,
+  voiceId: string,
+  startMeasureIndex: number,
+  layer: LayerIndex,
+  event: ScoreEvent,
+): InsertEventResult {
+  const evBeats = getEventBeats(event)
+  const isTuplet = Boolean(event.tuplet)
+  const startIdx = Math.max(0, Math.floor(startMeasureIndex))
+
+  // 1. Find the first measure >= startIdx that can accept this event
+  let targetMeasure = startIdx
+  for (let guard = 0; guard < 256; guard++) {
+    const cap = getMeasureCapacityBeats(snapshot, targetMeasure)
+    const used = getLayerUsedBeats(snapshot.measures, voiceId, targetMeasure, layer)
+    const remaining = cap - used
+
+    if (isTuplet) {
+      if (remaining >= evBeats - BEAT_EPS || (used <= BEAT_EPS && evBeats > cap)) {
+        break
+      }
+    } else if (remaining > BEAT_EPS) {
+      break
+    }
+    targetMeasure += 1
+  }
+
+  const targetKey = measureKey(voiceId, targetMeasure, layer)
+  const targetCap = getMeasureCapacityBeats(snapshot, targetMeasure)
+  const targetList = snapshot.measures[targetKey] ?? []
+  const targetUsed = targetList.reduce((sum, ev) => sum + getEventBeats(ev), 0)
+  const targetRemaining = Math.max(0, targetCap - targetUsed)
+
+  // 2. Event fits completely in targetMeasure (or indivisible tuplet on empty measure)
+  if (evBeats <= targetRemaining + BEAT_EPS || isTuplet) {
+    const nextPageCount = ensurePageCountForMeasure(
+      snapshot.pageCount,
+      snapshot.voices.length,
+      targetMeasure,
+    )
+    return {
+      snapshot: {
+        ...snapshot,
+        pageCount: nextPageCount,
+        measures: {
+          ...snapshot.measures,
+          [targetKey]: [...targetList, event],
+        },
+      },
+      measureIndex: targetMeasure,
+      eventId: event.id,
+      key: targetKey,
+      advancedMeasure: targetMeasure !== startIdx,
+      splitAcrossBarline: false,
+    }
+  }
+
+  // 3. Event exceeds remaining beats -> split cleanly across barline(s) without overflowing
+  const nextMeasures: Record<string, ScoreEvent[]> = { ...snapshot.measures }
+  let beatsLeft = Math.round(evBeats * 10000) / 10000
+  let curMeasure = targetMeasure
+  let isFirstPiece = true
+  let lastMeasure = targetMeasure
+  let lastEventId = event.id
+  let lastKey = targetKey
+
+  for (let stepGuard = 0; stepGuard < 8 && beatsLeft > BEAT_EPS; stepGuard++) {
+    const curKey = measureKey(voiceId, curMeasure, layer)
+    const curList = nextMeasures[curKey] ?? []
+    const curCap = getMeasureCapacityBeats(snapshot, curMeasure)
+    const curUsed = curList.reduce((sum, ev) => sum + getEventBeats(ev), 0)
+    const curRem = Math.max(0, Math.round((curCap - curUsed) * 10000) / 10000)
+
+    if (curRem <= BEAT_EPS) {
+      break
+    }
+
+    const sliceTarget = Math.min(beatsLeft, curRem)
+    const specs = beatsToRestDurations(sliceTarget)
+    if (specs.length === 0) break
+
+    const takenBeats = specs.reduce(
+      (sum, spec) => sum + DURATION_META[spec.duration].beats * (spec.dots === 1 ? 1.5 : 1),
+      0,
+    )
+    const remainingAfter = Math.round((beatsLeft - takenBeats) * 10000) / 10000
+    const nextCap = getMeasureCapacityBeats(snapshot, curMeasure + 1)
+    const nextUsed = getLayerUsedBeats(nextMeasures, voiceId, curMeasure + 1, layer)
+    const canContinue = remainingAfter > BEAT_EPS && nextCap - nextUsed > BEAT_EPS
+
+    const created: ScoreEvent[] = specs.map((spec, idx) => {
+      const firstOverall = isFirstPiece && idx === 0
+      const pieceId = firstOverall ? event.id : `${event.id}-p${curMeasure}-${idx}`
+      if (event.kind === 'rest') {
+        const restEv: RestScoreEvent = {
+          id: pieceId,
+          kind: 'rest',
+          duration: spec.duration,
+          dots: spec.dots,
+        }
+        return restEv
+      }
+
+      const baseNotes = getEventNotes(event)
+      const hasTieForward = idx < specs.length - 1 || canContinue
+      const hasTieBack = !firstOverall
+      const notes: PitchNote[] = baseNotes.map((n, nIdx) => ({
+        ...n,
+        id: firstOverall ? n.id : `${pieceId}-n${nIdx}`,
+        accidental: firstOverall ? n.accidental : null,
+        tieStart: hasTieForward || Boolean(n.tieStart && !canContinue && idx === specs.length - 1),
+        tieStop: hasTieBack || Boolean(firstOverall && n.tieStop),
+      }))
+
+      return normalizeNoteEvent({
+        ...event,
+        id: pieceId,
+        duration: spec.duration,
+        dots: spec.dots,
+        tuplet: undefined,
+        notes,
+        graceNotes: firstOverall ? event.graceNotes : undefined,
+        lyrics: firstOverall ? event.lyrics : undefined,
+      })
+    })
+
+    // First slice appends to end of current measure; tied continuations prepend to start of next measure
+    nextMeasures[curKey] = isFirstPiece ? [...curList, ...created] : [...created, ...curList]
+    lastMeasure = curMeasure
+    lastEventId = created[created.length - 1].id
+    lastKey = curKey
+    beatsLeft = remainingAfter
+    isFirstPiece = false
+
+    if (!canContinue) break
+    curMeasure += 1
+  }
+
+  const nextPageCount = ensurePageCountForMeasure(
+    snapshot.pageCount,
+    snapshot.voices.length,
+    lastMeasure,
+  )
+
+  return {
+    snapshot: {
+      ...snapshot,
+      pageCount: nextPageCount,
+      measures: nextMeasures,
+    },
+    measureIndex: lastMeasure,
+    eventId: lastEventId,
+    key: lastKey,
+    advancedMeasure: lastMeasure !== startIdx,
+    splitAcrossBarline: lastMeasure > targetMeasure,
+  }
 }

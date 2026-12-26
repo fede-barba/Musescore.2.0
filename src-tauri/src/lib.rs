@@ -1,14 +1,29 @@
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn shared_http_client() -> Result<&'static reqwest::Client, String> {
+    if let Some(client) = HTTP_CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .build()
+        .map_err(|e| format!("Errore client HTTP: {e}"))?;
+    Ok(HTTP_CLIENT.get_or_init(|| built))
+}
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -32,13 +47,79 @@ const CODEX_MODELS: &[&str] = &[
     "o4-mini",
 ];
 
+const DEFAULT_API_BASE_URL: &str = "https://amr-link.open-design.ai/v1";
+
 const API_FALLBACK_MODELS: &[&str] = &[
+    "deepseek-v4.1-flash-1214",
+    "kimi-k3.2-flash-eco",
     "gpt-4.1",
     "gpt-4.1-mini",
     "gpt-4o",
     "gpt-4o-mini",
     "o4-mini",
 ];
+
+fn parse_env_value(content: &str, key: &str) -> Option<String> {
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        if k.trim() != key {
+            continue;
+        }
+        let mut val = v.trim();
+        if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+            || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+        {
+            val = &val[1..val.len() - 1];
+        }
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn read_env_var(key: &str) -> Option<String> {
+    if let Ok(val) = std::env::var(key) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd.clone());
+        if let Some(parent) = cwd.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+
+    for dir in dirs {
+        for filename in [".env.local", ".env"] {
+            let path = dir.join(filename);
+            if let Ok(content) = fs::read_to_string(&path) {
+                if let Some(val) = parse_env_value(&content, key) {
+                    return Some(val);
+                }
+            }
+        }
+    }
+
+    None
+}
 
 const SYSTEM_PROMPT: &str = r#"Sei un assistente agente esperto di teoria musicale, armonia, composizione e notazione musicale integrato nell'editor MuseScore 2.0.
 Rispondi sempre in italiano, in modo chiaro e conciso.
@@ -185,6 +266,8 @@ struct ChatPayload {
     messages: Vec<IncomingMessage>,
     score_context: Value,
     tools: Option<Value>,
+    api_key: Option<String>,
+    api_base_url: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -558,71 +641,81 @@ fn parse_codex_turn_output(raw: &str) -> ChatResponse {
 }
 
 #[tauri::command]
-fn ai_status() -> AiStatus {
-    let (bin, version, logged_in, status_text) = inspect_codex();
-    let api_key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
-    let api_base_url = std::env::var("OPENAI_BASE_URL")
-        .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
+async fn ai_status() -> Result<AiStatus, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let (bin, version, logged_in, status_text) = inspect_codex();
+        let api_key = read_env_var("OPENAI_API_KEY").unwrap_or_default();
+        let api_base_url = read_env_var("OPENAI_BASE_URL")
+            .unwrap_or_else(|| DEFAULT_API_BASE_URL.to_string())
+            .trim_end_matches('/')
+            .to_string();
 
-    AiStatus {
-        codex_installed: bin.is_some(),
-        codex_version: version,
-        codex_logged_in: logged_in,
-        codex_status_text: status_text,
-        codex_path: bin.map(|p| p.display().to_string()),
-        api_key_configured: !api_key.trim().is_empty(),
-        api_base_url,
-    }
+        AiStatus {
+            codex_installed: bin.is_some(),
+            codex_version: version,
+            codex_logged_in: logged_in,
+            codex_status_text: status_text,
+            codex_path: bin.map(|p| p.display().to_string()),
+            api_key_configured: !api_key.trim().is_empty(),
+            api_base_url,
+        }
+    })
+    .await
+    .map_err(|e| format!("Errore controllo stato AI: {e}"))
 }
 
 #[tauri::command]
-fn ai_connect() -> ConnectResult {
-    let (bin_opt, _, logged_in, status_text) = inspect_codex();
-    if logged_in {
-        return ConnectResult {
-            ok: true,
-            message: status_text.unwrap_or_else(|| "Già autenticato con ChatGPT.".to_string()),
-        };
-    }
-
-    let Some(bin) = bin_opt else {
-        // On macOS, launch official standalone installer in Terminal (no Node.js / npx needed!)
-        if cfg!(target_os = "macos") {
-            let install_script = r#"curl -fsSL https://chatgpt.com/codex/install.sh | sh && "$HOME/.local/bin/codex" login"#;
-            let apple_script = format!(
-                r#"tell application "Terminal" to do script "{}""#,
-                install_script.replace('\\', "\\\\").replace('"', "\\\"")
-            );
-            let _ = Command::new("osascript")
-                .args(["-e", &apple_script])
-                .spawn();
+async fn ai_connect() -> Result<ConnectResult, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let (bin_opt, _, logged_in, status_text) = inspect_codex();
+        if logged_in {
             return ConnectResult {
                 ok: true,
-                message: "Aperto Terminale con l'installer ufficiale di Codex e il login ChatGPT. Al termine clicca ↻.".to_string(),
+                message: status_text.unwrap_or_else(|| "Già autenticato con ChatGPT.".to_string()),
             };
         }
-        return ConnectResult {
-            ok: false,
-            message: "CLI `codex` non trovato. Installalo con `npm i -g @openai/codex` o dall'installer ufficiale.".to_string(),
-        };
-    };
 
-    match codex_command(&bin)
-        .arg("login")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(_) => ConnectResult {
-            ok: true,
-            message: "Login ChatGPT avviato nel browser. Completa l'accesso e poi clicca ↻.".to_string(),
-        },
-        Err(e) => ConnectResult {
-            ok: false,
-            message: format!("Impossibile avviare `codex login`: {e}"),
-        },
-    }
+        let Some(bin) = bin_opt else {
+            // On macOS, launch official standalone installer in Terminal (no Node.js / npx needed!)
+            if cfg!(target_os = "macos") {
+                let install_script = r#"curl -fsSL https://chatgpt.com/codex/install.sh | sh && "$HOME/.local/bin/codex" login"#;
+                let apple_script = format!(
+                    r#"tell application "Terminal" to do script "{}""#,
+                    install_script.replace('\\', "\\\\").replace('"', "\\\"")
+                );
+                let _ = Command::new("osascript")
+                    .args(["-e", &apple_script])
+                    .spawn();
+                return ConnectResult {
+                    ok: true,
+                    message: "Aperto Terminale con l'installer ufficiale di Codex e il login ChatGPT. Al termine clicca ↻.".to_string(),
+                };
+            }
+            return ConnectResult {
+                ok: false,
+                message: "CLI `codex` non trovato. Installalo con `npm i -g @openai/codex` o dall'installer ufficiale.".to_string(),
+            };
+        };
+
+        match codex_command(&bin)
+            .arg("login")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(_) => ConnectResult {
+                ok: true,
+                message: "Login ChatGPT avviato nel browser. Completa l'accesso e poi clicca ↻.".to_string(),
+            },
+            Err(e) => ConnectResult {
+                ok: false,
+                message: format!("Impossibile avviare `codex login`: {e}"),
+            },
+        }
+    })
+    .await
+    .map_err(|e| format!("Errore connessione AI: {e}"))
 }
 
 fn read_codex_cached_models() -> Vec<AiModelInfo> {
@@ -726,9 +819,9 @@ fn read_codex_cached_models() -> Vec<AiModelInfo> {
 }
 
 #[tauri::command]
-fn ai_models(provider: String) -> Vec<AiModelInfo> {
+async fn ai_models(provider: String) -> Result<Vec<AiModelInfo>, String> {
     if provider == "openai-api" {
-        API_FALLBACK_MODELS
+        return Ok(API_FALLBACK_MODELS
             .iter()
             .map(|s| AiModelInfo {
                 id: (*s).to_string(),
@@ -740,24 +833,285 @@ fn ai_models(provider: String) -> Vec<AiModelInfo> {
                     Vec::new()
                 },
             })
-            .collect()
-    } else {
-        read_codex_cached_models()
+            .collect());
     }
+    tauri::async_runtime::spawn_blocking(read_codex_cached_models)
+        .await
+        .map_err(|e| format!("Errore lettura modelli: {e}"))
+}
+
+async fn run_openai_api_chat(payload: ChatPayload) -> Result<ChatResponse, String> {
+    let api_key = payload
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| read_env_var("OPENAI_API_KEY"))
+        .ok_or_else(|| {
+            "API Key non configurata. Inseriscila nel pannello AI (o in .env).".to_string()
+        })?;
+    let api_base_url = payload
+        .api_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| read_env_var("OPENAI_BASE_URL"))
+        .unwrap_or_else(|| DEFAULT_API_BASE_URL.to_string())
+        .trim_end_matches('/')
+        .to_string();
+
+    let mode = payload
+        .mode
+        .unwrap_or_else(|| "execute".to_string())
+        .trim()
+        .to_string();
+    let model = {
+        let m = payload.model.trim();
+        if m.is_empty() {
+            "deepseek-v4.1-flash-1214".to_string()
+        } else {
+            m.to_string()
+        }
+    };
+    let reasoning_effort = payload
+        .reasoning_effort
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+
+    let system_text = format!(
+        "{}{}\n\nCONTESTO SPARTITO:\n{}",
+        SYSTEM_PROMPT,
+        if mode == "plan" {
+            format!("\n\n{PLAN_MODE_PROMPT}")
+        } else {
+            String::new()
+        },
+        payload.score_context
+    );
+
+    let mut api_messages: Vec<Value> = vec![json!({
+        "role": "system",
+        "content": system_text,
+    })];
+
+    for msg in &payload.messages {
+        if msg.role == "tool" {
+            api_messages.push(json!({
+                "role": "tool",
+                "tool_call_id": msg.tool_call_id.as_deref().unwrap_or(""),
+                "content": if msg.content.is_empty() { "{}" } else { &msg.content },
+            }));
+            continue;
+        }
+        if msg.role == "assistant" {
+            if let Some(calls) = &msg.tool_calls {
+                if !calls.is_empty() {
+                    let mapped: Vec<Value> = calls
+                        .iter()
+                        .map(|tc| {
+                            json!({
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.name,
+                                    "arguments": serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_string()),
+                                }
+                            })
+                        })
+                        .collect();
+                    api_messages.push(json!({
+                        "role": "assistant",
+                        "content": if msg.content.is_empty() { Value::Null } else { Value::String(msg.content.clone()) },
+                        "tool_calls": mapped,
+                    }));
+                    continue;
+                }
+            }
+        }
+
+        let mut content_parts: Vec<Value> = Vec::new();
+        if !msg.content.is_empty() {
+            content_parts.push(json!({ "type": "text", "text": msg.content }));
+        }
+        if let Some(atts) = &msg.attachments {
+            for att in atts {
+                match att.kind.as_str() {
+                    "image" => {
+                        if let Some(url) = &att.data_url {
+                            content_parts.push(json!({
+                                "type": "image_url",
+                                "image_url": { "url": url }
+                            }));
+                        }
+                    }
+                    "video" | "pdf" => {
+                        if let Some(frames) = &att.frames {
+                            let label = if att.kind == "pdf" {
+                                format!("PDF allegato: {} ({} pagine estratte).", att.name, frames.len())
+                            } else {
+                                format!("Video allegato: {} ({} fotogrammi estratti).", att.name, frames.len())
+                            };
+                            content_parts.push(json!({ "type": "text", "text": label }));
+                            for frame in frames {
+                                let flabel = if att.kind == "pdf" {
+                                    format!("Pagina {}:", frame.timestamp_label)
+                                } else {
+                                    format!("Fotogramma a {}:", frame.timestamp_label)
+                                };
+                                content_parts.push(json!({ "type": "text", "text": flabel }));
+                                content_parts.push(json!({
+                                    "type": "image_url",
+                                    "image_url": { "url": frame.data_url }
+                                }));
+                            }
+                        }
+                    }
+                    "file" => {
+                        if let Some(text) = &att.text_content {
+                            content_parts.push(json!({
+                                "type": "text",
+                                "text": format!("[File: {}]\n{}", att.name, text)
+                            }));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let content_val = if content_parts.len() == 1 && content_parts[0].get("type") == Some(&json!("text")) {
+            content_parts[0].get("text").cloned().unwrap_or_else(|| json!(""))
+        } else if content_parts.is_empty() {
+            json!("")
+        } else {
+            Value::Array(content_parts)
+        };
+
+        api_messages.push(json!({
+            "role": msg.role,
+            "content": content_val,
+        }));
+    }
+
+    let mut req_body = json!({
+        "model": model,
+        "messages": api_messages,
+    });
+
+    if let Some(tools_val) = payload.tools.as_ref().and_then(|v| v.as_array()) {
+        if !tools_val.is_empty() {
+            let mapped_tools: Vec<Value> = tools_val
+                .iter()
+                .map(|t| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": t.get("name").cloned().unwrap_or(Value::Null),
+                            "description": t.get("description").cloned().unwrap_or(Value::Null),
+                            "parameters": t.get("parameters").cloned().unwrap_or(json!({})),
+                        }
+                    })
+                })
+                .collect();
+            req_body["tools"] = Value::Array(mapped_tools);
+            req_body["tool_choice"] = json!("auto");
+        }
+    }
+
+    if is_safe_reasoning_effort(&reasoning_effort)
+        && (model.starts_with('o') || model.starts_with("gpt-5") || model.starts_with("gpt-6"))
+    {
+        req_body["reasoning_effort"] = json!(reasoning_effort);
+    }
+
+    let client = shared_http_client()?;
+
+    let resp = client
+        .post(format!("{api_base_url}/chat/completions"))
+        .header("Authorization", format!("Bearer {api_key}"))
+        .json(&req_body)
+        .send()
+        .await
+        .map_err(|e| format!("Errore connessione API: {e}"))?;
+
+    let status = resp.status();
+    let data: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Risposta API non valida ({status}): {e}"))?;
+
+    if !status.is_success() {
+        let err_msg = data
+            .pointer("/error/message")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Errore API ({status})"));
+        return Err(err_msg);
+    }
+
+    let choice_msg = data.pointer("/choices/0/message");
+    let reply = choice_msg
+        .and_then(|m| m.get("content"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let mut tool_calls = Vec::new();
+    if let Some(arr) = choice_msg
+        .and_then(|m| m.get("tool_calls"))
+        .and_then(|v| v.as_array())
+    {
+        for (i, tc) in arr.iter().enumerate() {
+            let Some(name) = tc
+                .pointer("/function/name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let id = tc
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("call_{}", i + 1));
+            let arguments = tc
+                .pointer("/function/arguments")
+                .and_then(|v| v.as_str())
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .filter(|v| v.is_object())
+                .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+            tool_calls.push(IncomingToolCall {
+                id,
+                name: name.to_string(),
+                arguments,
+            });
+        }
+    }
+
+    Ok(ChatResponse {
+        reply,
+        tool_calls: if tool_calls.is_empty() {
+            None
+        } else {
+            Some(tool_calls)
+        },
+    })
 }
 
 #[tauri::command]
 async fn ai_chat(payload: ChatPayload) -> Result<ChatResponse, String> {
-    if payload.provider != "chatgpt-codex" {
-        return Err("In modalità desktop Tauri usa 'ChatGPT (abbonamento)'.".to_string());
+    if payload.provider == "openai-api" {
+        return run_openai_api_chat(payload).await;
     }
-
-    let (bin_opt, _, logged_in, _) = inspect_codex();
-    let bin = bin_opt.ok_or_else(|| {
-        "CLI `codex` non trovato. Premi 'Collega' per installarlo e accedere con ChatGPT.".to_string()
-    })?;
-    if !logged_in {
-        return Err("ChatGPT non collegato. Premi 'Collega' nel pannello AI.".to_string());
+    if payload.provider != "chatgpt-codex" {
+        return Err(format!("Provider AI non supportato: {}", payload.provider));
     }
 
     let model = payload.model.trim().to_string();
@@ -776,6 +1130,14 @@ async fn ai_chat(payload: ChatPayload) -> Result<ChatResponse, String> {
     let tools = payload.tools;
 
     let raw_reply = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let (bin_opt, _, logged_in, _) = inspect_codex();
+        let bin = bin_opt.ok_or_else(|| {
+            "CLI `codex` non trovato. Premi 'Collega' per installarlo e accedere con ChatGPT.".to_string()
+        })?;
+        if !logged_in {
+            return Err("ChatGPT non collegato. Premi 'Collega' nel pannello AI.".to_string());
+        }
+
         let img_dir = make_temp_dir("ms-codex-img")?;
         let out_dir = make_temp_dir("ms-codex-out")?;
         let out_file = out_dir.join("last.txt");
@@ -884,4 +1246,23 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_dotenv_values() {
+        let sample = "# comment\nOPENAI_API_KEY=\"sk-test-123\"\nexport OPENAI_BASE_URL=https://amr-link.open-design.ai/v1\n";
+        assert_eq!(
+            parse_env_value(sample, "OPENAI_API_KEY").as_deref(),
+            Some("sk-test-123")
+        );
+        assert_eq!(
+            parse_env_value(sample, "OPENAI_BASE_URL").as_deref(),
+            Some("https://amr-link.open-design.ai/v1")
+        );
+        assert_eq!(parse_env_value(sample, "MISSING"), None);
+    }
 }

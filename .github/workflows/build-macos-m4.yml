@@ -53,6 +53,7 @@ jobs:
             const p = 'src-tauri/tauri.conf.json';
             const cfg = JSON.parse(fs.readFileSync(p, 'utf8'));
             cfg.bundle.externalBin = ['binaries/codex'];
+            cfg.bundle.targets = ['dmg', 'app'];
             fs.writeFileSync(p, JSON.stringify(cfg, null, 2));
           "
 
